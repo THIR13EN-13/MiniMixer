@@ -1,0 +1,589 @@
+cmake_minimum_required(VERSION 3.22)
+
+# ==============================================================================
+# 0. 版本号 —— 全局唯一来源
+# 程序的所有版本信息（Windows PE 文件版本、ProjectInfo::versionString /
+# versionNumber、About 窗口）均由这里派生，发布新版本时
+# 只需修改本段。
+# ==============================================================================
+set(MINIMIXER_VERSION_MAJOR 0)     # x 位
+set(MINIMIXER_VERSION_MINOR 1)     # y 位
+set(MINIMIXER_VERSION_PATCH 0)     # z 位
+set(MINIMIXER_VERSION "${MINIMIXER_VERSION_MAJOR}.${MINIMIXER_VERSION_MINOR}.${MINIMIXER_VERSION_PATCH}")
+set(MINIMIXER_DISPLAY_VERSION "${MINIMIXER_VERSION} Release")   # UI / About 展示用
+
+project(MiniMixer
+    VERSION ${MINIMIXER_VERSION}
+    DESCRIPTION "轻量级单通道独立音频混音台"
+    LANGUAGES CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# ==============================================================================
+# 1. 定位 JUCE
+# ==============================================================================
+# 优先级：
+#   1. CMake 命令行参数 -D JUCE_DIR=<path>
+#   2. 环境变量 JUCE_DIR
+#   3. 项目根目录附近的常见位置（../JUCE、../../JUCE 等）
+#
+# 设置后即可直接使用本 CMake 配置构建，不依赖 Projucer 导出的 IDE 工程。
+if(NOT DEFINED JUCE_DIR)
+    if(DEFINED ENV{JUCE_DIR})
+        file(TO_CMAKE_PATH "$ENV{JUCE_DIR}" JUCE_DIR)
+    endif()
+endif()
+
+if(NOT JUCE_DIR)
+    # ProgramFiles(x86) 环境变量名包含括号，无法直接用 $ENV{...} 读取，
+    # 这里通过 cmd 获取，避免 CMake 解析错误。
+    if(WIN32)
+        execute_process(
+            COMMAND cmd /c "echo %ProgramFiles(x86)%"
+            OUTPUT_VARIABLE _program_files_x86
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+    endif()
+
+    set(_juce_candidates
+        "${CMAKE_CURRENT_SOURCE_DIR}/../JUCE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../JUCE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../JUCE"
+        "$ENV{USERPROFILE}/JUCE"
+        "$ENV{USERPROFILE}/source/JUCE"
+        "$ENV{USERPROFILE}/source/repos/JUCE"
+        "$ENV{ProgramFiles}/JUCE"
+        "${_program_files_x86}/JUCE"
+        "C:/JUCE"
+        "D:/JUCE")
+
+    foreach(_candidate IN LISTS _juce_candidates)
+        if(EXISTS "${_candidate}/CMakeLists.txt")
+            set(JUCE_DIR "${_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(NOT JUCE_DIR OR NOT EXISTS "${JUCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "找不到 JUCE 根目录。请通过以下任一方式指定：\n"
+        "  1. 设置环境变量 JUCE_DIR=<JUCE 根目录>\n"
+        "  2. 配置时传入 -D JUCE_DIR=<JUCE 根目录>\n"
+        "  3. 将 JUCE 放在项目根目录的 ../JUCE、../../JUCE 等常见位置。")
+endif()
+
+message(STATUS "MiniMixer: 使用 JUCE 目录: ${JUCE_DIR}")
+add_subdirectory("${JUCE_DIR}" JUCE)
+
+# ==============================================================================
+# 1.5 ASIO 支持
+# ==============================================================================
+# 本项目使用 Steinberg ASIO SDK 提供 ASIO 音频设备支持。
+# 使用 ASIO SDK 即表示你同意 Steinberg 的许可协议：
+#   https://www.steinberg.net/en/company/developers.html
+# ASIO 是 Steinberg Media Technologies GmbH 的注册商标。
+if(NOT DEFINED ASIO_DIR)
+    if(DEFINED ENV{ASIO_DIR})
+        file(TO_CMAKE_PATH "$ENV{ASIO_DIR}" ASIO_DIR)
+    endif()
+endif()
+
+if(NOT ASIO_DIR)
+    set(_asio_candidates
+        "${CMAKE_CURRENT_SOURCE_DIR}/../SDK/asiosdk_2.3.3_2019-06-14"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../SDK/asiosdk_2.3.3_2019-06-14"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../SDK/asiosdk_2.3.3_2019-06-14"
+        "$ENV{USERPROFILE}/SDK/asiosdk_2.3.3_2019-06-14"
+        "C:/SDK/asiosdk_2.3.3_2019-06-14"
+        "D:/CodePacks/Store/SDK/asiosdk_2.3.3_2019-06-14")
+
+    foreach(_candidate IN LISTS _asio_candidates)
+        if(EXISTS "${_candidate}/common/iasiodrv.h")
+            set(ASIO_DIR "${_candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(NOT ASIO_DIR OR NOT EXISTS "${ASIO_DIR}/common/iasiodrv.h")
+    message(FATAL_ERROR
+        "找不到 Steinberg ASIO SDK。请通过以下任一方式指定：\n"
+        "  1. 设置环境变量 ASIO_DIR=<ASIO SDK 根目录>\n"
+        "  2. 配置时传入 -D ASIO_DIR=<ASIO SDK 根目录>\n"
+        "  3. 将 ASIO SDK 放在常见位置（如 ../SDK/asiosdk_2.3.3_2019-06-14）。")
+endif()
+
+message(STATUS "MiniMixer: 使用 ASIO SDK 目录: ${ASIO_DIR}")
+set(_asio_include_dir "${ASIO_DIR}/common")
+
+# ==============================================================================
+# 2. 源文件
+# ==============================================================================
+set(_minixer_sources
+    Source/Main.cpp
+    Source/MainComponent.cpp
+    Source/MainComponent.h
+    Source/Mixer/MixerTrack.h
+    Source/LookAndFeel/MixerLookAndFeel.cpp
+    Source/LookAndFeel/MixerLookAndFeel.h
+    Source/Plugin/PluginRegistry.cpp
+    Source/Plugin/PluginRegistry.h
+    Source/Plugin/PluginManagerComponent.cpp
+    Source/Plugin/PluginManagerComponent.h
+    Source/Plugin/PluginEditorWindow.cpp
+    Source/Plugin/PluginEditorWindow.h
+    Source/Plugin/PluginArchitecture.cpp
+    Source/Plugin/PluginArchitecture.h
+    Source/Plugin/PluginNode.h
+    Source/Plugin/LocalPluginNode.cpp
+    Source/Plugin/LocalPluginNode.h
+    Source/Plugin/PluginBlacklist.cpp
+    Source/Plugin/PluginBlacklist.h
+    Source/Plugin/PluginSlotState.h
+    Source/Plugin/StudioOneImporter.cpp
+    Source/Plugin/StudioOneImporter.h
+    Source/Plugin/PluginSelectorComponent.cpp
+    Source/Plugin/PluginSelectorComponent.h
+    Source/PluginScanner/ScannerData.h
+    Source/PluginScanner/VST3Scanner.h
+    Source/PluginScanner/VST3Scanner.cpp
+    Source/PluginScanner/VST3PluginDescriptionMapper.h
+    Source/Settings/AppSettings.cpp
+    Source/Settings/AppSettings.h
+    Source/Settings/VirtualAudioDriver.cpp
+    Source/Settings/VirtualAudioDriver.h
+    Source/Settings/KeyboardShortcut.cpp
+    Source/Settings/KeyboardShortcut.h
+    Source/Settings/ShortcutInputSource.cpp
+    Source/Settings/ShortcutInputSource.h
+    Source/Settings/MidiShortcutInputManager.cpp
+    Source/Settings/MidiShortcutInputManager.h
+    Source/Settings/HidShortcutInputManager.cpp
+    Source/Settings/HidShortcutInputManager.h
+    Source/Components/LevelMeterComponent.cpp
+    Source/Components/LevelMeterComponent.h
+    Source/Components/PrecisionDragSlider.cpp
+    Source/Components/PrecisionDragSlider.h
+    Source/Components/RotaryKnobComponent.cpp
+    Source/Components/RotaryKnobComponent.h
+    Source/Components/FaderComponent.cpp
+    Source/Components/FaderComponent.h
+    Source/Components/PluginSlotComponent.cpp
+    Source/Components/PluginSlotComponent.h
+    Source/Components/ChannelStripComponent.cpp
+    Source/Components/ChannelStripComponent.h
+    Source/Components/SettingsComponent.cpp
+    Source/Components/SettingsComponent.h
+    Source/Components/PresetBarComponent.cpp
+    Source/Components/PresetBarComponent.h
+    Source/Components/LevelMeterProcessor.cpp
+    Source/Components/LevelMeterProcessor.h
+    Source/Components/PluginMonitorWindow.cpp
+    Source/Components/PluginMonitorWindow.h
+    Source/Components/KeyCaptureButton.cpp
+    Source/Components/KeyCaptureButton.h
+    Source/Components/ShortcutsSettingsComponent.cpp
+    Source/Components/ShortcutsSettingsComponent.h
+    Source/Components/SlideToConfirmComponent.cpp
+    Source/Components/SlideToConfirmComponent.h
+    Source/Components/AboutComponent.cpp
+    Source/Components/AboutComponent.h
+    Source/Components/SendRackComponent.cpp
+    Source/Components/SendRackComponent.h
+    Source/Components/TrackAdministration.h
+    Source/Components/TracksSettingsComponent.cpp
+    Source/Components/TracksSettingsComponent.h
+    Source/Components/RecordingPanelComponent.cpp
+    Source/Components/RecordingPanelComponent.h
+    Source/Components/RecordingWaveformComponent.cpp
+    Source/Components/RecordingWaveformComponent.h
+    Source/Recording/RecordTapProcessor.cpp
+    Source/Recording/RecordTapProcessor.h
+    Source/Recording/PlaybackProcessor.cpp
+    Source/Recording/PlaybackProcessor.h
+    Source/Bluetooth/BluetoothAudioManager.cpp
+    Source/Bluetooth/BluetoothAudioManager.h
+    Source/Bluetooth/BluetoothLoopbackProcessor.cpp
+    Source/Bluetooth/BluetoothLoopbackProcessor.h
+    Source/AsioVadPro/AsioVadPro.cpp
+    Source/AsioVadPro/AsioVadPro.h
+)
+
+# Release 保持 /O2 实时处理性能，只裁剪未引用代码并合并相同函数。
+function(minimixer_optimize_release target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE
+            $<$<CONFIG:Release>:/Gy>
+            $<$<CONFIG:Release>:/Gw>
+            $<$<CONFIG:Release>:/GL>)
+        target_link_options(${target} PRIVATE
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+            $<$<CONFIG:Release>:/LTCG>)
+    endif()
+endfunction()
+
+# ==============================================================================
+# 2.5 随附 VST3：Tone Generator、Limiter & Compressor
+# ==============================================================================
+# ==============================================================================
+# 2.5 随附 VST3：Tone Generator、Limiter & Compressor
+#     两者均为原生实现（VST3 SDK + Win32/GDI+），不链接任何 JUCE 模块。
+# ==============================================================================
+if(WIN32)
+    set(_vst3_sdk_dir "${JUCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK")
+
+    set(_vst3_sdk_sources
+        "${_vst3_sdk_dir}/base/source/baseiids.cpp"
+        "${_vst3_sdk_dir}/base/source/fbuffer.cpp"
+        "${_vst3_sdk_dir}/base/source/fdebug.cpp"
+        "${_vst3_sdk_dir}/base/source/fobject.cpp"
+        "${_vst3_sdk_dir}/base/source/fstreamer.cpp"
+        "${_vst3_sdk_dir}/base/source/fstring.cpp"
+        "${_vst3_sdk_dir}/base/source/updatehandler.cpp"
+        "${_vst3_sdk_dir}/base/thread/source/flock.cpp"
+        "${_vst3_sdk_dir}/pluginterfaces/base/conststringtable.cpp"
+        "${_vst3_sdk_dir}/pluginterfaces/base/coreiids.cpp"
+        "${_vst3_sdk_dir}/pluginterfaces/base/funknown.cpp"
+        "${_vst3_sdk_dir}/pluginterfaces/base/ustring.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/common/commonstringconvert.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/common/memorystream.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/common/pluginview.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/utility/stringconvert.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vstbus.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vstcomponent.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vstcomponentbase.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vsteditcontroller.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vstinitiids.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/vstparameters.cpp")
+
+    function(minimixer_add_native_vst3 target output_name)
+        add_library(${target} MODULE ${ARGN} ${_vst3_sdk_sources})
+
+        set_target_properties(${target} PROPERTIES
+            OUTPUT_NAME "${output_name}"
+            PREFIX ""
+            SUFFIX ".vst3")
+
+        target_include_directories(${target} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source"
+            "${_vst3_sdk_dir}")
+
+        target_compile_definitions(${target} PRIVATE
+            _CRT_SECURE_NO_WARNINGS
+            UNICODE
+            _UNICODE
+            NOMINMAX)
+
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /utf-8 /W3)
+        endif()
+
+        minimixer_optimize_release(${target})
+        target_link_libraries(${target} PRIVATE gdiplus ole32 user32 gdi32)
+    endfunction()
+
+    minimixer_add_native_vst3(ToneGeneratorNative "Tone Generator"
+        Source/Plugin/ToneGenerator/Native/ToneGeneratorNative.cpp
+        Source/Plugin/ToneGenerator/Native/ToneGeneratorNative.h
+        Source/Plugin/ToneGenerator/Native/ToneGeneratorView.cpp
+        Source/Plugin/ToneGenerator/Native/ToneGeneratorView.h)
+
+    minimixer_add_native_vst3(LimiterNative "LimiterCompressor"
+        Source/Plugin/Limiter/Native/LimiterNative.cpp
+        Source/Plugin/Limiter/Native/LimiterNative.h
+        Source/Plugin/Limiter/Native/LimiterView.cpp
+        Source/Plugin/Limiter/Native/LimiterView.h)
+endif()
+
+# ==============================================================================
+# 3. 独立 MiniMixer VST3（VST3 SDK + Win32/GDI+，不链接 JUCE）
+# ==============================================================================
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    minimixer_add_native_vst3(MiniMixerVST3_VST3 "MiniMixer"
+        Source/Plugin/MiniMixer/Native/NativeVST3.cpp
+        Source/Plugin/MiniMixer/Native/NativeVST3.h
+        Source/Plugin/MiniMixer/Native/MiniMixerNative.cpp
+        Source/Plugin/MiniMixer/Native/MiniMixerNative.h
+        Source/Plugin/MiniMixer/Native/MiniMixerView.cpp
+        Source/Plugin/MiniMixer/Native/MiniMixerView.h
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module_win32.cpp")
+
+    target_compile_definitions(MiniMixerVST3_VST3 PRIVATE
+        MINIMIXER_STANDALONE_PLUGIN=1
+        MINIMIXER_VERSION_MAJOR=${MINIMIXER_VERSION_MAJOR}
+        MINIMIXER_VERSION_MINOR=${MINIMIXER_VERSION_MINOR}
+        MINIMIXER_VERSION_PATCH=${MINIMIXER_VERSION_PATCH}
+        MINIMIXER_DISPLAY_VERSION="${MINIMIXER_DISPLAY_VERSION}")
+    target_link_libraries(MiniMixerVST3_VST3 PRIVATE shell32)
+endif()
+
+# ==============================================================================
+# 3.5 沙箱原型：独立进程托管插件 + 共享内存音频通道
+#     仅用于验证「插件崩溃不影响主程序」与跨进程实时性，
+#     不链接进 MiniMixer，也不随主程序发布。
+# ==============================================================================
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(_sandbox_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/Source/Sandbox")
+
+    function(minimixer_add_sandbox_target target)
+        target_include_directories(${target} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source"
+            "${_vst3_sdk_dir}")
+
+        target_compile_definitions(${target} PRIVATE
+            _CRT_SECURE_NO_WARNINGS
+            UNICODE
+            _UNICODE
+            NOMINMAX)
+
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /utf-8 /W3)
+        endif()
+
+        minimixer_optimize_release(${target})
+        target_link_libraries(${target} PRIVATE shell32 ole32 user32 gdi32 avrt winmm)
+    endfunction()
+
+    add_executable(MiniMixerSandboxHost
+        "${_sandbox_source_dir}/SandboxHostMain.cpp"
+        "${_sandbox_source_dir}/SandboxProtocol.h"
+        Source/Plugin/MiniMixer/Native/NativeVST3.cpp
+        Source/Plugin/MiniMixer/Native/NativeVST3.h
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module_win32.cpp"
+        ${_vst3_sdk_sources})
+    minimixer_add_sandbox_target(MiniMixerSandboxHost)
+
+    add_executable(MiniMixerSandboxTest
+        "${_sandbox_source_dir}/SandboxTest.cpp"
+        "${_sandbox_source_dir}/SandboxClient.cpp"
+        "${_sandbox_source_dir}/SandboxClient.h"
+        "${_sandbox_source_dir}/SandboxProtocol.h")
+    minimixer_add_sandbox_target(MiniMixerSandboxTest)
+endif()
+
+# ==============================================================================
+# 4. 主程序 MiniMixer (GUI app)
+# ==============================================================================
+# MiniMixer 主程序固定为 64 位。
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    juce_add_gui_app(MiniMixer
+        VERSION     ${MINIMIXER_VERSION}
+        COMPANY_NAME ""
+        PRODUCT_NAME "MiniMixer"
+        IS_SYNTHESIZER          FALSE
+        NEEDS_MIDI_INPUT        FALSE
+        NEEDS_MIDI_OUTPUT       FALSE
+        IS_MIDI_EFFECT          FALSE
+        EDITOR_WANTS_KEYBOARD_FOCUS FALSE)
+
+    # 应用图标（Windows .ico）。JUCE 的 ICON_BIG 在 Windows 上会调用 juceaide 转换图片格式，
+    # 因此这里直接生成 resources.rc 并链接，避免对输入格式的额外要求。
+    if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/minixer_06_warm_orange.ico")
+        set(_minixer_rc "${CMAKE_CURRENT_BINARY_DIR}/MiniMixer_generated_resources.rc")
+        file(WRITE "${_minixer_rc}"
+            "// Auto-generated by CMake\n"
+            "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/assets/minixer_06_warm_orange.ico\"\n")
+        target_sources(MiniMixer PRIVATE "${_minixer_rc}")
+    endif()
+
+    target_sources(MiniMixer PRIVATE ${_minixer_sources})
+
+    # 沙箱原型：主程序侧的进程外节点 + 宿主可执行文件随构建复制到输出目录。
+    if(WIN32 AND TARGET MiniMixerSandboxHost)
+        target_sources(MiniMixer PRIVATE
+            Source/Plugin/SandboxPluginNode.cpp
+            Source/Plugin/SandboxPluginNode.h
+            Source/Sandbox/SandboxClient.cpp
+            Source/Sandbox/SandboxClient.h
+            Source/Sandbox/SandboxProtocol.h)
+
+        add_dependencies(MiniMixer MiniMixerSandboxHost)
+
+        add_custom_command(TARGET MiniMixer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:MiniMixerSandboxHost>"
+                "$<TARGET_FILE_DIR:MiniMixer>/MiniMixerSandboxHost.exe")
+    endif()
+
+    if(WIN32)
+        add_dependencies(MiniMixer ToneGeneratorNative LimiterNative MiniMixerVST3_VST3)
+    endif()
+
+    # 随主程序部署：两个原生 VST3 均为单文件，直接复制。
+    if(WIN32)
+        add_custom_command(TARGET ToneGeneratorNative POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>/Plugins"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:ToneGeneratorNative>"
+                "$<TARGET_FILE_DIR:MiniMixer>/Plugins/Tone Generator.vst3")
+
+        add_custom_command(TARGET LimiterNative POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>/Plugins"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:LimiterNative>"
+                "$<TARGET_FILE_DIR:MiniMixer>/Plugins/LimiterCompressor.vst3")
+        # 原生目标直接生成 Windows 单文件 VST3，同步到 Release 根目录和 Plugins。
+        add_custom_command(TARGET MiniMixerVST3_VST3 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>"
+            COMMAND ${CMAKE_COMMAND} -E rm -rf
+                "$<TARGET_FILE_DIR:MiniMixer>/MiniMixer.vst3"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:MiniMixerVST3_VST3>"
+                "$<TARGET_FILE_DIR:MiniMixer>/MiniMixer.vst3"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>/Plugins"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:MiniMixerVST3_VST3>"
+                "$<TARGET_FILE_DIR:MiniMixer>/Plugins/MiniMixer.vst3")
+    endif()
+
+    target_include_directories(MiniMixer PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        ${CMAKE_CURRENT_SOURCE_DIR}/JuceLibraryCode
+        ${_asio_include_dir}
+        ${JUCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK)
+
+    # C++/WinRT 头文件（用于 BluetoothAudioManager 调用 Windows.Media.Audio.AudioPlaybackConnection API）
+    if(WIN32)
+        # 查找 Windows SDK cppwinrt 目录
+        if(NOT DEFINED _cppwinrt_include_dir)
+            # 优先用 CMake 提供的 CMAKE_WINDOWS_KITS_10_DIR
+            set(_sdk_root "")
+            if(DEFINED CMAKE_WINDOWS_KITS_10_DIR AND EXISTS "${CMAKE_WINDOWS_KITS_10_DIR}/Include")
+                set(_sdk_root "${CMAKE_WINDOWS_KITS_10_DIR}")
+            else()
+                # 用注册表查 (x86) Program Files 路径，避免 $ENV{ProgramFiles(x86)} 括号解析问题
+                get_filename_component(_pfx86_dir
+                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion;ProgramFilesDir]"
+                    ABSOLUTE CACHE)
+                set(_sdk_candidate "${_pfx86_dir}/Windows Kits/10")
+                if(EXISTS "${_sdk_candidate}/Include")
+                    set(_sdk_root "${_sdk_candidate}")
+                elseif(EXISTS "$ENV{ProgramFiles}/Windows Kits/10/Include")
+                    set(_sdk_root "$ENV{ProgramFiles}/Windows Kits/10")
+                endif()
+            endif()
+
+            if(_sdk_root)
+                # 取版本号最高的 Include 子目录
+                file(GLOB _sdk_include_dirs LIST_DIRECTORIES true "${_sdk_root}/Include/*")
+                set(_best_sdk "")
+                set(_best_version "0.0.0.0")
+                foreach(_d IN LISTS _sdk_include_dirs)
+                    get_filename_component(_ver "${_d}" NAME)
+                    if(_ver MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" AND _ver VERSION_GREATER _best_version)
+                        set(_best_version "${_ver}")
+                        set(_best_sdk "${_d}")
+                    endif()
+                endforeach()
+                if(_best_sdk AND EXISTS "${_best_sdk}/cppwinrt/winrt/base.h")
+                    set(_cppwinrt_include_dir "${_best_sdk}/cppwinrt")
+                    message(STATUS "MiniMixer: 启用 C++/WinRT 支持: ${_cppwinrt_include_dir}")
+                endif()
+            endif()
+        endif()
+
+        if(_cppwinrt_include_dir)
+            target_include_directories(MiniMixer PRIVATE "${_cppwinrt_include_dir}")
+            # /await 在 MSVC 14.52+ 已 deprecated，改用 _SILENCE_EXPERIMENTAL 宏抑制警告
+            target_compile_definitions(MiniMixer PRIVATE _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+            target_link_libraries(MiniMixer PRIVATE windowsapp ole32 uuid)
+            target_compile_definitions(MiniMixer PRIVATE MINIMIXER_WITH_WINRT=1)
+        else()
+            message(STATUS "MiniMixer: 未找到 C++/WinRT 头文件，蓝牙音频功能将被编译时禁用")
+            target_compile_definitions(MiniMixer PRIVATE MINIMIXER_WITH_WINRT=0)
+        endif()
+    endif()
+
+    target_compile_definitions(MiniMixer PRIVATE
+        JUCE_STRICT_REFCOUNTEDPOINTER=1
+        JUCE_PLUGINHOST_VST3=1
+        JUCE_ASIO=1
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        # 界面只用 PNG/JPEG，录音与回放只用 WAV，关闭其余编解码器以缩减体积
+        JUCE_USE_WEBP=0
+        JUCE_USE_FLAC=0
+        JUCE_USE_OGGVORBIS=0
+        # 窗口、默认图像和垂直同步均使用软件路径，避免 Direct2D/Direct3D 初始化；需要对应 JUCE 补丁。
+        JUCE_DEFAULT_RENDERING_ENGINE=0
+        DONT_SET_USING_JUCE_NAMESPACE=1
+        # 版本号统一由 CMake 顶部派生，通过编译宏注入代码
+        MINIMIXER_VERSION_MAJOR=${MINIMIXER_VERSION_MAJOR}
+        MINIMIXER_VERSION_MINOR=${MINIMIXER_VERSION_MINOR}
+        MINIMIXER_VERSION_PATCH=${MINIMIXER_VERSION_PATCH}
+        MINIMIXER_DISPLAY_VERSION="${MINIMIXER_DISPLAY_VERSION}")
+
+    if(MSVC)
+        target_compile_definitions(MiniMixer PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(MiniMixer PRIVATE /utf-8 /W4)
+        minimixer_optimize_release (MiniMixer)
+    else()
+        target_compile_options(MiniMixer PRIVATE -Wall -Wextra)
+    endif()
+
+    # 只对本工程源文件强制包含 UTF-8 版本的 TRANS 定义（不能作用于 JUCE 模块源文件）
+    if(MSVC)
+        set_property(SOURCE ${_minixer_sources} APPEND PROPERTY COMPILE_OPTIONS
+            "/FI\"${CMAKE_CURRENT_SOURCE_DIR}/Source/Utf8Text.h\"")
+    endif()
+
+    target_link_libraries(MiniMixer PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_devices
+        juce::juce_audio_formats
+        juce::juce_audio_processors
+        juce::juce_audio_utils
+        juce::juce_core
+        juce::juce_data_structures
+        juce::juce_events
+        juce::juce_graphics
+        juce::juce_gui_basics)
+
+    if(WIN32)
+        target_link_libraries(MiniMixer PRIVATE setupapi newdev cfgmgr32 advapi32 dwmapi ole32 winmm)
+    endif()
+endif()
+
+# 公开签名的 ASIOVADPRO 4 设备版是主程序唯一随附的虚拟音频驱动。
+if(WIN32 AND TARGET MiniMixer)
+    set(_asiovadpro_driver_dir
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ASIOLinkProFIX-0.2/driver-variants/x64/4devices_8channels")
+    set(_asiovadpro_script_dir "${CMAKE_CURRENT_SOURCE_DIR}/Tools/AsioVadProProbe")
+    if(EXISTS "${_asiovadpro_driver_dir}/asiovadpro.inf"
+       AND EXISTS "${_asiovadpro_driver_dir}/asiovadpro.sys"
+       AND EXISTS "${_asiovadpro_driver_dir}/asiovadpro.cat")
+        add_custom_command(TARGET MiniMixer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:MiniMixer>/ASIOVADPRO/Driver"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_asiovadpro_driver_dir}/asiovadpro.inf"
+                "${_asiovadpro_driver_dir}/asiovadpro.sys"
+                "${_asiovadpro_driver_dir}/asiovadpro.cat"
+                "$<TARGET_FILE_DIR:MiniMixer>/ASIOVADPRO/Driver"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_asiovadpro_script_dir}/Install-AsioVadPro.ps1"
+                "${_asiovadpro_script_dir}/Remove-AsioVadPro.ps1"
+                "$<TARGET_FILE_DIR:MiniMixer>/ASIOVADPRO")
+    endif()
+endif()
+
+# ==============================================================================
+# 5. 安装/打包辅助（可选）
+# ==============================================================================
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    install(TARGETS MiniMixer
+        RUNTIME DESTINATION bin)
+endif()

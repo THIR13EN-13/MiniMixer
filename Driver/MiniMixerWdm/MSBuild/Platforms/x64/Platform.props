@@ -1,0 +1,7 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <_PlatformFolder>$(MSBuildThisFileDirectory)</_PlatformFolder>
+    <VCTargetsPath>$(CurrentVCTargetsPath)</VCTargetsPath>
+  </PropertyGroup>
+  <Import Project="$(CurrentVCTargetsPath)\Microsoft.Cpp.Platform.props" />
+</Project>

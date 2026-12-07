@@ -1,0 +1,44 @@
+# ---- 构建输出 ----
+build/
+out/
+release/
+cmake-build-*/
+CMakeUserPresets.json
+*.sln
+*.vcxproj.user
+
+# ---- 二进制与编译产物 ----
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.iobj
+*.ipdb
+*.vst3
+*.sys
+*.cat
+*.cer
+*.pfx
+*.mdmp
+*.wav
+MiniMixer_release.zip
+MiniMixer.zip
+
+# ---- 内部规划文档，不公开 ----
+docs/
+
+# ---- 驱动编译输出（源码与 INF 仍保留在版本库中）----
+Driver/MiniMixerWdm/x64/
+Driver/**/Release/
+
+# ---- 第三方驱动包（ASIO Link Pro 等，版权归第三方，不随源码分发）----
+third_party/
+
+# ---- 编辑器 / 系统 ----
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
