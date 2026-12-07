@@ -16,6 +16,7 @@ MiniMixer 不是 DAW，也不是完整宿主，它只做混音台该做的事：
 - **VST3 插件机架**：插件扫描与分类、黑名单、插件预设、插件参数编辑
 - **进程外插件沙箱**：可选把插件放到独立子进程托管，单插件崩溃不拖垮主程序
 - **低延迟音频**：ASIO 与 WASAPI 设备支持，输入/输出设备可分别指定
+- **延迟监控**：状态栏与插件监视器实时显示真实往返延迟（输入缓冲 + 最长激活效果链 + 输出缓冲），旁路/静音链路不计入
 - **虚拟声卡路由**：通过 ASIOVADPRO 虚拟设备把处理后的音频回送给系统（驱动需自行获取，见下文）
 - **内置原生插件**：Tone Generator、Limiter & Compressor，以及独立可用的 MiniMixer VST3
 - **录音与回放**：录制输入/总线音频，带波形显示
@@ -29,7 +30,7 @@ MiniMixer 不是 DAW，也不是完整宿主，它只做混音台该做的事：
 Source/               主程序源码（JUCE GUI + 音频引擎）
   AsioVadPro/         ASIOVADPRO 虚拟驱动通信（私有 IOCTL）
   Plugin/             VST3 宿主与内置原生插件
-  Sandbox/            进程外插件隔离原型
+  Sandbox/            进程外插件隔离（独立宿主进程，插件崩溃不影响主程序）
   Components/         界面组件
 Driver/MiniMixerWdm/  WDM 虚拟音频驱动源码（WDK 工程，可选构建）
 Tools/                ASIOVADPRO 安装脚本与探测工具
