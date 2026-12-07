@@ -60,7 +60,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
 cmake --build build --config Release
 ```
 
-`JUCE_DIR` 与 `ASIO_DIR` 也可通过同名环境变量提供，CMake 会自动在若干常见位置查找。构建产物位于 `build/MiniMixer_artefacts/Release/`，其中包含主程序、`Plugins/` 下随附的三个 VST3，以及沙箱宿主 `MiniMixerSandboxHost.exe`。
+`JUCE_DIR` 与 `ASIO_DIR` 也可通过同名环境变量提供，CMake 会自动在若干常见位置查找。构建产物位于 `build/MiniMixer_artefacts/Release/`，其中包含主程序、`Plugins/` 下随附的四个 VST3，以及沙箱宿主 `MiniMixerSandboxHost.exe`。
 
 ## 关于虚拟声卡
 
