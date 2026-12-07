@@ -474,13 +474,8 @@ int wmain (int argc, wchar_t** argv)
     {
         HWND window = nullptr;
         Steinberg::IPlugView* view = nullptr;
-        // 嵌入前的顶层窗口状态，detach 时原样还原。
-        HWND originalParent = nullptr;
-        RECT originalRect {};
+        // 插件自报的视图尺寸，openEditor 应答时带回给客户端。
         Steinberg::ViewRect originalViewRect {};
-        LONG_PTR originalStyle = 0;
-        LONG_PTR originalExStyle = 0;
-        bool embedded = false;
     };
     EditorState editor;
 
@@ -498,17 +493,12 @@ int wmain (int argc, wchar_t** argv)
         none = 0,
         openEditor,
         closeEditor,
-        embedEditor,
-        detachEditor,
     };
 
     struct UiJob
     {
         UiCommand command = UiCommand::none;
         std::uint32_t sequence = 0; // 对应的控制请求序号，用于写回应答
-        HWND parent = nullptr;
-        int width = 0;
-        int height = 0;
     };
 
     std::mutex uiMutex;
@@ -517,13 +507,12 @@ int wmain (int argc, wchar_t** argv)
     HANDLE uiWakeEvent = CreateEventW (nullptr, FALSE, FALSE, nullptr);
 
     // 音频线程只投递，不等待：GUI 线程完成后自行写回控制应答。
-    auto postUiJob = [&] (UiCommand command, std::uint32_t sequence,
-                          HWND parent, int width, int height) -> bool
+    auto postUiJob = [&] (UiCommand command, std::uint32_t sequence) -> bool
     {
         std::lock_guard<std::mutex> lock (uiMutex);
         if (pendingJob.command != UiCommand::none)
             return false;
-        pendingJob = UiJob { command, sequence, parent, width, height };
+        pendingJob = UiJob { command, sequence };
         SetEvent (uiWakeEvent);
         return true;
     };
@@ -633,73 +622,6 @@ int wmain (int argc, wchar_t** argv)
             DestroyWindow (editor.window);
             editor.window = nullptr;
         }
-        editor.embedded = false;
-    };
-
-    // 跨进程嵌入：直接把宿主里的编辑器窗口 SetParent 到客户端窗口下。
-    // 窗口仍由宿主线程创建 / 绘制，任何崩溃都只会让这块区域消失。
-    auto embedEditor = [&] (HWND parentWindow, int width, int height) -> bool
-    {
-        if (editor.window == nullptr || editor.view == nullptr
-            || parentWindow == nullptr || ! IsWindow (parentWindow))
-            return false;
-        if (width <= 0 || height <= 0)
-            return false;
-
-        if (! editor.embedded)
-        {
-            editor.originalParent = GetParent (editor.window);
-            editor.originalStyle = GetWindowLongPtrW (editor.window, GWL_STYLE);
-            editor.originalExStyle = GetWindowLongPtrW (editor.window, GWL_EXSTYLE);
-            GetWindowRect (editor.window, &editor.originalRect);
-            editor.embedded = true;
-        }
-
-        // 顶层窗口 → 子窗口：去掉边框与标题，只保留 WS_CHILD。
-        const LONG_PTR childStyle =
-            (editor.originalStyle & ~static_cast<LONG_PTR> (WS_OVERLAPPEDWINDOW))
-            | WS_CHILD | WS_CLIPSIBLINGS;
-        SetWindowLongPtrW (editor.window, GWL_STYLE, childStyle);
-        SetWindowLongPtrW (editor.window, GWL_EXSTYLE,
-                           editor.originalExStyle & ~static_cast<LONG_PTR> (WS_EX_APPWINDOW));
-        SetLastError (0);
-        HWND previousParent = SetParent (editor.window, parentWindow);
-        const DWORD setParentError = GetLastError();
-        SetWindowPos (editor.window, nullptr, 0, 0, width, height,
-                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-
-        Steinberg::ViewRect rect {};
-        rect.right = width;
-        rect.bottom = height;
-        editor.view->onSize (&rect);
-        RedrawWindow (editor.window, nullptr, nullptr,
-                      RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
-
-        const bool embeddedOk = GetParent (editor.window) == parentWindow;
-        appendHostLog (L"嵌入编辑器 parent=" + std::to_wstring (reinterpret_cast<std::uintptr_t> (parentWindow))
-                           + L" 有效=" + (IsWindow (parentWindow) ? L"是" : L"否")
-                           + L" 尺寸=" + std::to_wstring (width) + L"x" + std::to_wstring (height)
-                           + L" 错误=" + std::to_wstring (setParentError)
-                           + L" 结果=" + (embeddedOk ? L"成功" : L"失败"));
-        (void) previousParent;
-        return embeddedOk;
-    };
-
-    auto detachEditor = [&]() -> bool
-    {
-        if (editor.window == nullptr || editor.view == nullptr || ! editor.embedded)
-            return false;
-
-        SetWindowLongPtrW (editor.window, GWL_STYLE, editor.originalStyle);
-        SetWindowLongPtrW (editor.window, GWL_EXSTYLE, editor.originalExStyle);
-        SetParent (editor.window, editor.originalParent);
-        SetWindowPos (editor.window, nullptr, editor.originalRect.left, editor.originalRect.top,
-                      editor.originalRect.right - editor.originalRect.left,
-                      editor.originalRect.bottom - editor.originalRect.top,
-                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        editor.view->onSize (&editor.originalViewRect);
-        editor.embedded = false;
-        return true;
     };
 
     // UI 循环由主线程执行：UAD 等插件的 IPlugView::attached 会等待
@@ -751,17 +673,6 @@ int wmain (int argc, wchar_t** argv)
                         break;
                     case UiCommand::closeEditor:
                         closeEditor();
-                        break;
-                    case UiCommand::embedEditor:
-                        if (embedEditor (job.parent, job.width, job.height))
-                            result = static_cast<std::uint64_t> (
-                                reinterpret_cast<std::uintptr_t> (editor.window));
-                        else
-                            status = ControlStatus::failed;
-                        break;
-                    case UiCommand::detachEditor:
-                        if (! detachEditor())
-                            status = ControlStatus::failed;
                         break;
                     default:
                         break;
@@ -817,18 +728,11 @@ int wmain (int argc, wchar_t** argv)
         {
             case ControlCommand::openEditor: uiCommand = UiCommand::openEditor; break;
             case ControlCommand::closeEditor: uiCommand = UiCommand::closeEditor; break;
-            case ControlCommand::embedEditor: uiCommand = UiCommand::embedEditor; break;
-            case ControlCommand::detachEditor: uiCommand = UiCommand::detachEditor; break;
             default: break;
         }
         if (uiCommand != UiCommand::none)
         {
-            const bool queued = postUiJob (
-                uiCommand, request,
-                reinterpret_cast<HWND> (static_cast<std::uintptr_t> (
-                    control.result.load (std::memory_order_relaxed))),
-                static_cast<int> (control.viewWidth.load (std::memory_order_relaxed)),
-                static_cast<int> (control.viewHeight.load (std::memory_order_relaxed)));
+            const bool queued = postUiJob (uiCommand, request);
             if (! queued)
             {
                 appendHostLog (L"编辑器命令入队失败（上一条未完成）");

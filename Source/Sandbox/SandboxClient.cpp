@@ -616,9 +616,7 @@ void SandboxClient::stop()
 bool SandboxClient::sendControl (ControlCommand command, std::uint32_t parameterId, float value,
                                  const std::uint8_t* input, std::uint32_t inputSize,
                                  std::uint32_t& status, std::uint64_t& result,
-                                 std::vector<std::uint8_t>& output, int timeoutMs,
-                                 std::uint32_t viewWidth, std::uint32_t viewHeight,
-                                 std::uint64_t requestResult)
+                                 std::vector<std::uint8_t>& output, int timeoutMs)
 {
     std::lock_guard<std::mutex> lock (controlMutex);
     output.clear();
@@ -636,10 +634,7 @@ bool SandboxClient::sendControl (ControlCommand command, std::uint32_t parameter
     control.command.store (static_cast<std::uint32_t> (command), std::memory_order_relaxed);
     control.paramId.store (parameterId, std::memory_order_relaxed);
     control.paramValue.store (value, std::memory_order_relaxed);
-    control.result.store (requestResult, std::memory_order_relaxed);
     control.payloadSize.store (inputSize, std::memory_order_relaxed);
-    control.viewWidth.store (viewWidth, std::memory_order_relaxed);
-    control.viewHeight.store (viewHeight, std::memory_order_relaxed);
 
     const std::uint32_t sequence = ++controlSequence;
     control.requestSeq.store (sequence, std::memory_order_release);
@@ -784,28 +779,6 @@ bool SandboxClient::closeEditor (int timeoutMs)
     std::uint64_t result = 0;
     std::vector<std::uint8_t> output;
     return sendControl (ControlCommand::closeEditor, 0, 0.0f, nullptr, 0,
-                        status, result, output, timeoutMs);
-}
-
-bool SandboxClient::embedEditor (std::uint64_t parentWindow, int width, int height, int timeoutMs)
-{
-    if (parentWindow == 0 || width <= 0 || height <= 0)
-        return false;
-    std::uint32_t status = 0;
-    std::uint64_t result = 0;
-    std::vector<std::uint8_t> output;
-    return sendControl (ControlCommand::embedEditor, 0, 0.0f, nullptr, 0,
-                        status, result, output, timeoutMs,
-                        static_cast<std::uint32_t> (width), static_cast<std::uint32_t> (height),
-                        parentWindow);
-}
-
-bool SandboxClient::detachEditor (int timeoutMs)
-{
-    std::uint32_t status = 0;
-    std::uint64_t result = 0;
-    std::vector<std::uint8_t> output;
-    return sendControl (ControlCommand::detachEditor, 0, 0.0f, nullptr, 0,
                         status, result, output, timeoutMs);
 }
 

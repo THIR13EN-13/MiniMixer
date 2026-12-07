@@ -94,12 +94,6 @@ public:
     bool pollOpenEditorResult (std::uint64_t& windowHandle, int& width, int& height, bool& finished);
     bool closeEditor (int timeoutMs = 3000);
 
-    // 把宿主进程里的编辑器窗口 SetParent 到 parentWindow 下（跨进程子窗口），
-    // 并填满父窗口客户区；重复调用可用于跟随父窗口尺寸变化。
-    bool embedEditor (std::uint64_t parentWindow, int width, int height, int timeoutMs = 3000);
-    // 还原为宿主内的独立顶层窗口（尺寸回到插件报告的大小）。
-    bool detachEditor (int timeoutMs = 3000);
-
     /** 插件上报的处理延迟（采样）；宿主未就绪时返回 0。 */
     int pluginLatencySamples() const;
 
@@ -116,9 +110,7 @@ private:
     bool sendControl (ControlCommand command, std::uint32_t parameterId, float value,
                       const std::uint8_t* input, std::uint32_t inputSize,
                       std::uint32_t& status, std::uint64_t& result,
-                      std::vector<std::uint8_t>& output, int timeoutMs,
-                      std::uint32_t viewWidth = 0, std::uint32_t viewHeight = 0,
-                      std::uint64_t requestResult = 0);
+                      std::vector<std::uint8_t>& output, int timeoutMs);
     void mute (float* const* output, int numSamples) const;
     void recordLatency (double microseconds);
 

@@ -18,6 +18,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <cwctype>
@@ -328,6 +329,10 @@ class ComponentHandler final : public Steinberg::Vst::IComponentHandler,
                                public Steinberg::Vst::IComponentHandler2
 {
 public:
+    /** 编辑控制器指针。UI 交互需要同步写回控制器：相当一部分插件在 process
+        中读取控制器侧的参数值，只靠 inputParameterChanges 它们不会生效。 */
+    Steinberg::Vst::IEditController* controller = nullptr;
+
     Steinberg::tresult PLUGIN_API queryInterface (const Steinberg::TUID iid, void** obj) override
     {
         if (obj == nullptr) return Steinberg::kInvalidArgument;
@@ -361,6 +366,16 @@ public:
     Steinberg::tresult PLUGIN_API performEdit (Steinberg::Vst::ParamID id,
                                                 Steinberg::Vst::ParamValue value) override
     {
+        // 与常规宿主一致：把 UI 交互写回编辑控制器。
+        // 部分插件（老式 VST3、WaveShell 等）在 process 里直接读控制器侧的参数值，
+        // 只通过 inputParameterChanges 传递会表现为"调参数没有反应"。
+        // syncingController 防止个别插件在 setParamNormalized 内回调 performEdit 造成递归。
+        if (controller != nullptr && ! syncingController.exchange (true))
+        {
+            controller->setParamNormalized (id, value);
+            syncingController.store (false);
+        }
+
         std::lock_guard<std::mutex> lock (mutex);
         for (int index = 0; index < count; ++index)
             if (pending[static_cast<std::size_t> (index)].id == id)
@@ -390,6 +405,7 @@ private:
         Steinberg::Vst::ParamValue value = 0.0;
     };
     std::mutex mutex;
+    std::atomic<bool> syncingController { false };
     std::array<PendingValue, 128> pending {};
     int count = 0;
 };
@@ -531,6 +547,9 @@ struct PluginInstance::Impl
     Steinberg::IPtr<Steinberg::Vst::IConnectionPoint> controllerConnection;
     ComponentHandler handler;
     ParameterChanges parameterChanges;
+    // 输出参数队列：规范要求宿主提供有效对象，部分插件会无条件写入（电平表、
+    // 只读参数等），传入 nullptr 时它们可能直接返回失败或崩溃。
+    ParameterChanges outputParameterChanges;
     std::vector<Steinberg::Vst::AudioBusBuffers> inputBuses;
     std::vector<Steinberg::Vst::AudioBusBuffers> outputBuses;
     int inputChannelCount = 2;    // 主输入总线实际使用的声道数（0/1/2）
@@ -652,6 +671,7 @@ struct PluginInstance::Impl
             return false;
         }
         controllerInitialized = true;
+        handler.controller = controller.get();
 
         Steinberg::FUnknownPtr<Steinberg::Vst::IConnectionPoint> componentPoint (component.get());
         Steinberg::FUnknownPtr<Steinberg::Vst::IConnectionPoint> controllerPoint (controller.get());
@@ -925,11 +945,11 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
 
     impl->parameterChanges.clear();
     impl->handler.drainInto (impl->parameterChanges);
+    impl->outputParameterChanges.clear();
     impl->processContext.projectTimeSamples = impl->projectTimeSamples;
-    impl->processContext.continousTimeSamples =
-        impl->processContext.sampleRate > 1.0
-            ? static_cast<double> (impl->projectTimeSamples) / impl->processContext.sampleRate
-            : 0.0;
+    // continousTimeSamples 的单位是采样而非秒：此前按秒写入会让依赖该字段的
+    // 时基类插件（调制、延迟同步、包络等）计算结果错误。
+    impl->processContext.continousTimeSamples = impl->projectTimeSamples;
 
     Steinberg::Vst::ProcessData data {};
     data.processMode = Steinberg::Vst::kRealtime;
@@ -940,17 +960,20 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
     data.inputs = impl->inputBuses.data();
     data.outputs = impl->outputBuses.data();
     data.inputParameterChanges = &impl->parameterChanges;
+    data.outputParameterChanges = &impl->outputParameterChanges;
     data.processContext = &impl->processContext;
-    const auto result = impl->processor->process (data);
+    impl->processor->process (data);
 
-    if (result == kResultOk)
-        impl->projectTimeSamples += numSamples;
+    // 返回非 kResultOk 不视为致命失败：不少插件在旁通 / 静音 / 无输入时返回
+    // kResultFalse，但输出缓冲依然有效（JUCE 等宿主同样不会丢弃这些输出）。
+    // 输出缓冲在函数开头已清零，插件确实没有写入时自然得到静音。
+    impl->projectTimeSamples += numSamples;
 
     // 单声道输出插件：复制到右声道，避免沙箱立体声通道只剩左声道有声。
-    if (result == kResultOk && impl->outputChannelCount == 1 && outputs[1] != nullptr)
+    if (impl->outputChannelCount == 1 && outputs[1] != nullptr)
         std::copy (outputs[0], outputs[0] + numSamples, outputs[1]);
 
-    return result == kResultOk;
+    return true;
 }
 
 int PluginInstance::parameterCount() const

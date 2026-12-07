@@ -8,8 +8,7 @@
 //
 // 用法示例：
 //   MiniMixerSandboxTest.exe --plugin "...\Plugins\Tone Generator.vst3" --seconds 6
-//   MiniMixerSandboxTest.exe --plugin "...\LimiterCompressor.vst3" --embed --seconds 6
-//   （--embed：编辑器的窗口跨进程嵌入到测试程序的独立窗口，验证尺寸跟随 / 分离 / 重嵌）
+//   MiniMixerSandboxTest.exe --plugin "...\LimiterCompressor.vst3" --editor --seconds 6
 // ==============================================================================
 
 #include "SandboxClient.h"
@@ -51,89 +50,7 @@ struct TestOptions
     int maxRestarts = 3;
     double killAtSeconds = -1.0;
     bool editorTest = false;
-    bool embedTest = false;
     bool preopenEditor = false;
-};
-
-// 模拟主程序的插件面板窗口：独立线程跑消息循环，音频线程继续在主线程跑。
-struct EmbedHostWindow
-{
-    HWND window = nullptr;
-    HANDLE ready = nullptr;
-    std::thread thread;
-
-    static LRESULT CALLBACK windowProc (HWND window, UINT message, WPARAM wParam, LPARAM lParam)
-    {
-        if (message == WM_DESTROY)
-            PostQuitMessage (0);
-        return DefWindowProcW (window, message, wParam, lParam);
-    }
-
-    bool create (int width, int height)
-    {
-        ready = CreateEventW (nullptr, TRUE, FALSE, nullptr);
-        thread = std::thread ([this, width, height]()
-        {
-            static const wchar_t* className = L"MiniMixerSandboxTestWindow";
-            WNDCLASSEXW windowClass {};
-            windowClass.cbSize = sizeof (windowClass);
-            windowClass.lpfnWndProc = &EmbedHostWindow::windowProc;
-            windowClass.hInstance = GetModuleHandleW (nullptr);
-            windowClass.hCursor = LoadCursorW (nullptr, IDC_ARROW);
-            windowClass.hbrBackground = reinterpret_cast<HBRUSH> (COLOR_BTNFACE + 1);
-            windowClass.lpszClassName = className;
-            RegisterClassExW (&windowClass);
-
-            window = CreateWindowExW (0, className, L"MiniMixer 沙箱编辑器嵌入窗口",
-                                      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                      CW_USEDEFAULT, CW_USEDEFAULT, width, height,
-                                      nullptr, nullptr, GetModuleHandleW (nullptr), nullptr);
-            SetEvent (ready);
-
-            MSG message {};
-            while (GetMessageW (&message, nullptr, 0, 0) > 0)
-            {
-                TranslateMessage (&message);
-                DispatchMessageW (&message);
-            }
-        });
-        WaitForSingleObject (ready, 3000);
-        return window != nullptr;
-    }
-
-    void resize (int width, int height)
-    {
-        if (window == nullptr)
-            return;
-        SetWindowPos (window, nullptr, 0, 0, width, height,
-                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-
-    bool clientSize (int& width, int& height) const
-    {
-        RECT rect {};
-        if (window == nullptr || ! GetClientRect (window, &rect))
-            return false;
-        width = rect.right - rect.left;
-        height = rect.bottom - rect.top;
-        return width > 0 && height > 0;
-    }
-
-    void destroy()
-    {
-        if (window != nullptr)
-        {
-            PostMessageW (window, WM_CLOSE, 0, 0);
-            window = nullptr;
-        }
-        if (thread.joinable())
-            thread.join();
-        if (ready != nullptr)
-        {
-            CloseHandle (ready);
-            ready = nullptr;
-        }
-    }
 };
 
 std::string toUtf8 (const std::wstring& text)
@@ -173,8 +90,7 @@ void printUsage()
         "  --host-delay-ms <毫秒>  故障注入：宿主每块额外延迟\n"
         "  --kill-at <秒>          故障注入：指定时刻强杀宿主\n"
         "  --editor                第 1 秒打开插件编辑器，第 3 秒关闭\n"
-        "  --embed                 把编辑器跨进程嵌入测试窗口（隐含 --editor）\n"
-        "  --editor-preopen        音频循环开始前就打开（并嵌入）编辑器\n"
+        "  --editor-preopen        音频循环开始前就打开编辑器\n"
         "  --max-restarts <次数>   崩溃重启上限，默认 3\n");
 }
 
@@ -212,11 +128,6 @@ bool parseOptions (int argc, wchar_t** argv, TestOptions& options)
             options.maxRestarts = static_cast<int> (std::max (0L, std::wcstol (value, nullptr, 10)));
         else if (argument == L"--editor")
             options.editorTest = true;
-        else if (argument == L"--embed")
-        {
-            options.editorTest = true;
-            options.embedTest = true;
-        }
         else if (argument == L"--editor-preopen")
         {
             options.editorTest = true;
@@ -286,8 +197,6 @@ int wmain (int argc, wchar_t** argv)
         std::printf ("故障注入: 宿主每块额外延迟 %d ms\n", options.hostDelayMs);
     if (options.killAtSeconds >= 0.0)
         std::printf ("故障注入: 第 %.1f 秒强杀宿主\n", options.killAtSeconds);
-    if (options.embedTest)
-        std::printf ("编辑器测试: 跨进程嵌入到独立测试窗口（缩放 / 分离 / 重嵌 / 关闭）\n");
 
     ClientOptions clientOptions;
     clientOptions.hostExecutable = options.hostPath;
@@ -354,9 +263,6 @@ int wmain (int argc, wchar_t** argv)
     double elapsedSeconds = 0.0;
     bool killed = false;
     bool editorOpened = false;
-    bool editorResized = false;
-    bool editorDetached = false;
-    bool editorReembedded = false;
     bool editorClosed = false;
     std::uint64_t editorHandle = 0;
     float outputPeak = 0.0f;
@@ -364,48 +270,13 @@ int wmain (int argc, wchar_t** argv)
     double callbackMaxMs = 0.0;
     double callbackTotalMs = 0.0;
 
-    EmbedHostWindow embedWindow;
-    if (options.embedTest)
-    {
-        if (embedWindow.create (760, 520))
-            std::printf ("嵌入目标窗口已创建（独立线程消息循环）\n");
-        else
-            std::printf ("嵌入目标窗口创建失败，退化为 --editor 模式\n");
-    }
-
-    auto embedAtCurrentSize = [&] (const char* label)
-    {
-        int width = 0;
-        int height = 0;
-        if (! embedWindow.clientSize (width, height))
-        {
-            std::printf ("  %s 失败：父窗口客户区不可用\n", label);
-            return;
-        }
-        const HWND editorWindow =
-            reinterpret_cast<HWND> (static_cast<std::uintptr_t> (editorHandle));
-        const bool embedded = client.embedEditor (
-            reinterpret_cast<std::uint64_t> (embedWindow.window), width, height);
-        RECT rect {};
-        GetWindowRect (editorWindow, &rect);
-        std::printf ("  %s：%s，父客户区 %dx%d，编辑窗口 %ldx%ld，GetParent=%p（期望 %p）\n",
-                     label, embedded ? "成功" : "失败", width, height,
-                     rect.right - rect.left, rect.bottom - rect.top,
-                     reinterpret_cast<void*> (GetParent (editorWindow)),
-                     reinterpret_cast<void*> (embedWindow.window));
-    };
-    const bool embedding = options.embedTest && embedWindow.window != nullptr;
-    const double closeEditorAt = embedding ? 4.5 : 3.0;
-
-    // 预开模式：音频循环开始前就打开（并嵌入）编辑器，
-    // 这样统计里只剩「嵌入态持续运行」的开销，不含打开 / 关闭编辑器的代价。
+    // 预开模式：音频循环开始前就打开编辑器，
+    // 这样统计里只剩「编辑器持续打开」的开销，不含打开 / 关闭编辑器的代价。
     if (options.preopenEditor && options.editorTest)
     {
         editorOpened = client.openEditor (editorHandle);
         std::printf ("启动前打开编辑器：%s，窗口 0x%llX\n", editorOpened ? "成功" : "失败",
                      static_cast<unsigned long long> (editorHandle));
-        if (editorOpened && embedding)
-            embedAtCurrentSize ("启动前嵌入");
     }
 
     const double startUs = steadyMicroseconds();
@@ -462,36 +333,9 @@ int wmain (int argc, wchar_t** argv)
                          elapsedSeconds, editorOpened ? "成功" : "失败",
                          static_cast<unsigned long long> (editorHandle),
                          editorOpened && IsWindow (reinterpret_cast<HWND> (editorHandle)) ? 1 : 0);
-            if (editorOpened && embedding)
-                embedAtCurrentSize ("首次嵌入");
-        }
-        else if (editorOpened && embedding && ! editorResized && elapsedSeconds >= 2.0)
-        {
-            editorResized = true;
-            embedWindow.resize (900, 620);
-            embedAtCurrentSize ("父窗口缩放后重新贴合");
-        }
-        else if (editorOpened && embedding && editorResized && ! editorDetached
-                 && elapsedSeconds >= 3.0)
-        {
-            editorDetached = true;
-            const HWND editorWindow =
-                reinterpret_cast<HWND> (static_cast<std::uintptr_t> (editorHandle));
-            const bool detached = client.detachEditor();
-            std::printf ("[%.1f s] 取消嵌入：%s，IsWindow=%d，GetParent=%p\n",
-                         elapsedSeconds, detached ? "成功" : "失败",
-                         IsWindow (editorWindow) ? 1 : 0,
-                         reinterpret_cast<void*> (GetParent (editorWindow)));
-        }
-        else if (editorOpened && embedding && editorDetached && ! editorReembedded
-                 && elapsedSeconds >= 3.5)
-        {
-            editorReembedded = true;
-            embedAtCurrentSize ("重新嵌入");
         }
         else if (options.editorTest && editorOpened && ! editorClosed
-                 && elapsedSeconds >= closeEditorAt
-                 && (! embedding || editorReembedded))
+                 && elapsedSeconds >= 3.0)
         {
             editorClosed = true;
             const bool closed = client.closeEditor();
@@ -528,8 +372,6 @@ int wmain (int argc, wchar_t** argv)
                                              : "全程旁通，插件未成功处理任何音频块"));
 
     client.stop();
-    // 宿主已退出，嵌入的窗口随之消失；父窗口正常关闭即可。
-    embedWindow.destroy();
     timeEndPeriod (1);
     return 0;
 }

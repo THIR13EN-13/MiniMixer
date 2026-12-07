@@ -31,6 +31,64 @@ void appendSandboxLog (const juce::String& text)
 
 constexpr int kSandboxMaxBlockSize = sandbox::kMaxBlockSize; // 协议里每个槽的固定容量
 
+constexpr std::uint32_t kSandboxStateMagic = 0x33545356u; // 'VST3'
+
+/** 把旧会话里的 JUCE VST3 状态（<VST3PluginState> XML）转换为宿主使用的二进制容器。
+    沙箱启用前的会话保存的是 JUCE 格式，直接交给宿主会因魔数不匹配而恢复失败。 */
+bool convertLegacyVst3State (const void* data, int sizeInBytes, std::vector<std::uint8_t>& converted)
+{
+    if (data == nullptr || sizeInBytes < static_cast<int> (sizeof (std::uint32_t)))
+        return false;
+
+    std::uint32_t magic = 0;
+    std::memcpy (&magic, data, sizeof (magic));
+
+    if (magic == kSandboxStateMagic)
+        return false; // 已是沙箱容器
+
+    auto xml = juce::AudioProcessor::getXmlFromBinary (data, sizeInBytes);
+
+    if (xml == nullptr || xml->getTagName() != "VST3PluginState")
+        return false;
+
+    juce::MemoryBlock componentState;
+    juce::MemoryBlock controllerState;
+
+    if (auto* element = xml->getChildByName ("IComponent"))
+        componentState.fromBase64Encoding (element->getAllSubText());
+
+    if (auto* element = xml->getChildByName ("IEditController"))
+        controllerState.fromBase64Encoding (element->getAllSubText());
+
+    converted.clear();
+
+    auto appendUint32 = [&converted] (std::uint32_t value)
+    {
+        const auto offset = converted.size();
+        converted.resize (offset + sizeof (value));
+        std::memcpy (converted.data() + offset, &value, sizeof (value));
+    };
+
+    appendUint32 (kSandboxStateMagic);
+    appendUint32 (1);
+    appendUint32 (static_cast<std::uint32_t> (componentState.getSize()));
+    appendUint32 (static_cast<std::uint32_t> (controllerState.getSize()));
+
+    if (componentState.getSize() > 0)
+    {
+        const auto* start = static_cast<const std::uint8_t*> (componentState.getData());
+        converted.insert (converted.end(), start, start + componentState.getSize());
+    }
+
+    if (controllerState.getSize() > 0)
+    {
+        const auto* start = static_cast<const std::uint8_t*> (controllerState.getData());
+        converted.insert (converted.end(), start, start + controllerState.getSize());
+    }
+
+    return true;
+}
+
 } // anonymous namespace
 
 //==============================================================================
@@ -79,14 +137,14 @@ bool SandboxPluginNode::initialize (double sampleRate, int bufferSize, juce::Str
 
     if (! hostExecutable.existsAsFile())
     {
-        errorMessage = "未找到沙箱宿主：" + hostExecutable.getFullPathName();
+        errorMessage = TRANS ("未找到沙箱宿主：") + hostExecutable.getFullPathName();
         return false;
     }
 
     if (currentBufferSize > kSandboxMaxBlockSize)
     {
-        errorMessage = "沙箱原型仅支持不超过 " + juce::String (kSandboxMaxBlockSize)
-                       + " 样本的音频块，当前缓冲为 " + juce::String (currentBufferSize);
+        errorMessage = TRANS ("沙箱原型仅支持不超过 ") + juce::String (kSandboxMaxBlockSize)
+                       + TRANS (" 样本的音频块，当前缓冲为 ") + juce::String (currentBufferSize);
         return false;
     }
 
@@ -102,7 +160,7 @@ bool SandboxPluginNode::startHost (juce::String& errorMessage)
 
     if (! pluginFile.exists())
     {
-        errorMessage = "插件路径不存在：" + pluginFile.getFullPathName();
+        errorMessage = TRANS ("插件路径不存在：") + pluginFile.getFullPathName();
         return false;
     }
 
@@ -126,15 +184,15 @@ bool SandboxPluginNode::startHost (juce::String& errorMessage)
     {
         errorMessage = juce::String (message.c_str());
         running.store (false, std::memory_order_relaxed);
-        appendSandboxLog ("沙箱启动失败 [" + pluginDescription.name + "]：" + errorMessage);
+        appendSandboxLog (TRANS ("沙箱启动失败 [") + pluginDescription.name + "]：" + errorMessage);
         return false;
     }
 
     running.store (true, std::memory_order_relaxed);
     crashNotified.store (false, std::memory_order_relaxed);
-    appendSandboxLog ("沙箱启动成功 [" + pluginDescription.name + "] 缓冲 "
-                          + juce::String (currentBufferSize) + " 采样 "
-                          + juce::String (currentSampleRate) + " Hz 超时 "
+    appendSandboxLog (TRANS ("沙箱启动成功 [") + pluginDescription.name + TRANS ("] 缓冲 ")
+                          + juce::String (currentBufferSize) + TRANS (" 采样 ")
+                          + juce::String (currentSampleRate) + TRANS (" Hz 超时 ")
                           + juce::String (options.timeoutMs) + " ms");
     return true;
 }
@@ -214,7 +272,7 @@ void SandboxPluginNode::setProcessingSuspended (bool shouldSuspend)
     if (! startHost (error))
     {
         lastError = error;
-        juce::Logger::writeToLog ("SandboxPluginNode: 恢复沙箱失败：" + error);
+        juce::Logger::writeToLog (TRANS ("SandboxPluginNode: 恢复沙箱失败：") + error);
         return;
     }
 
@@ -244,7 +302,7 @@ void SandboxPluginNode::prepareToPlay (double sampleRate, int samplesPerBlockExp
         juce::String error;
 
         if (! startHost (error))
-            juce::Logger::writeToLog ("SandboxPluginNode: 采样率切换失败：" + error);
+            juce::Logger::writeToLog (TRANS ("SandboxPluginNode: 采样率切换失败：") + error);
     }
 }
 
@@ -314,7 +372,7 @@ void SandboxPluginNode::notifyCrashed()
     if (crashNotified.exchange (true))
         return;
 
-    appendSandboxLog ("沙箱插件永久失败 [" + pluginDescription.name + "]："
+    appendSandboxLog (TRANS ("沙箱插件永久失败 [") + pluginDescription.name + "]："
                           + getCrashReason());
 
     // 节点销毁与回调都在消息线程，弱引用过期即放弃通知。
@@ -347,7 +405,7 @@ void SandboxPluginNode::showEditorWindow (juce::Component* /*parent*/)
     if (! client.beginOpenEditor())
     {
         editorOpening.store (false);
-        appendSandboxLog ("打开沙箱编辑器失败（请求发送失败）[" + pluginDescription.name + "]");
+        appendSandboxLog (TRANS ("打开沙箱编辑器失败（请求发送失败）[") + pluginDescription.name + "]");
         return;
     }
 
@@ -379,7 +437,7 @@ void SandboxPluginNode::pollEditorOpen (int attempt)
             else
             {
                 self->editorOpening.store (false);
-                appendSandboxLog ("打开沙箱编辑器超时 [" + self->pluginDescription.name + "]");
+                appendSandboxLog (TRANS ("打开沙箱编辑器超时 [") + self->pluginDescription.name + "]");
             }
             return;
         }
@@ -389,11 +447,11 @@ void SandboxPluginNode::pollEditorOpen (int attempt)
         if (! opened)
         {
             juce::Logger::writeToLog ("SandboxPluginNode: 打开沙箱编辑器失败");
-            appendSandboxLog ("打开沙箱编辑器失败 [" + self->pluginDescription.name + "]");
+            appendSandboxLog (TRANS ("打开沙箱编辑器失败 [") + self->pluginDescription.name + "]");
             return;
         }
 
-        appendSandboxLog ("编辑器已打开 [" + self->pluginDescription.name + "] "
+        appendSandboxLog (TRANS ("编辑器已打开 [") + self->pluginDescription.name + "] "
                               + juce::String (width) + "x" + juce::String (height));
     });
 }
@@ -434,22 +492,28 @@ void SandboxPluginNode::setStateInformation (const void* data, int sizeInBytes)
     if (data == nullptr || sizeInBytes <= 0)
         return;
 
+    const auto* bytes = static_cast<const std::uint8_t*> (data);
+    std::vector<std::uint8_t> payload (bytes, bytes + sizeInBytes);
+
+    // 兼容旧会话：沙箱启用前保存的是 JUCE 的 VST3 状态 XML。
+    if (convertLegacyVst3State (data, sizeInBytes, payload))
+        appendSandboxLog (TRANS ("已转换旧格式插件状态 [") + pluginDescription.name + "] "
+                              + juce::String (sizeInBytes) + TRANS (" 字节"));
+
     if (! running.load (std::memory_order_relaxed))
     {
-        suspendedState.setSize (static_cast<std::size_t> (sizeInBytes));
-        std::memcpy (suspendedState.getData(), data, static_cast<std::size_t> (sizeInBytes));
+        suspendedState.setSize (payload.size());
+        std::memcpy (suspendedState.getData(), payload.data(), payload.size());
         return;
     }
 
-    const auto* bytes = static_cast<const std::uint8_t*> (data);
-
-    const bool restored = client.loadState (std::vector<std::uint8_t> (bytes, bytes + sizeInBytes));
+    const bool restored = client.loadState (payload);
     if (! restored)
         juce::Logger::writeToLog ("SandboxPluginNode: 恢复插件状态失败");
 
-    appendSandboxLog ("恢复插件状态 [" + pluginDescription.name + "] "
-                          + juce::String (sizeInBytes) + " 字节 "
-                          + (restored ? "成功" : "失败"));
+    appendSandboxLog (TRANS ("恢复插件状态 [") + pluginDescription.name + "] "
+                          + juce::String (static_cast<int> (payload.size())) + TRANS (" 字节 ")
+                          + (restored ? TRANS ("成功") : TRANS ("失败")));
 }
 
 //==============================================================================

@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.22)
 # ==============================================================================
 set(MINIMIXER_VERSION_MAJOR 0)     # x 位
 set(MINIMIXER_VERSION_MINOR 1)     # y 位
-set(MINIMIXER_VERSION_PATCH 1)     # z 位
+set(MINIMIXER_VERSION_PATCH 2)     # z 位
 set(MINIMIXER_VERSION "${MINIMIXER_VERSION_MAJOR}.${MINIMIXER_VERSION_MINOR}.${MINIMIXER_VERSION_PATCH}")
 set(MINIMIXER_DISPLAY_VERSION "${MINIMIXER_VERSION} Release")   # UI / About 展示用
 
@@ -167,8 +167,6 @@ set(_minixer_sources
     Source/Components/LevelMeterComponent.h
     Source/Components/PrecisionDragSlider.cpp
     Source/Components/PrecisionDragSlider.h
-    Source/Components/RotaryKnobComponent.cpp
-    Source/Components/RotaryKnobComponent.h
     Source/Components/FaderComponent.cpp
     Source/Components/FaderComponent.h
     Source/Components/PluginSlotComponent.cpp
@@ -409,6 +407,13 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
             Source/Sandbox/SandboxClient.cpp
             Source/Sandbox/SandboxClient.h
             Source/Sandbox/SandboxProtocol.h)
+
+        # 这些源文件不在 _minixer_sources 中，需单独强制包含 UTF-8 版 TRANS 定义，
+        # 否则其中的中文字面量会按 ASCII 解析，写进日志后变成乱码。
+        if(MSVC)
+            set_property(SOURCE Source/Plugin/SandboxPluginNode.cpp APPEND PROPERTY COMPILE_OPTIONS
+                "/FI\"${CMAKE_CURRENT_SOURCE_DIR}/Source/Utf8Text.h\"")
+        endif()
 
         add_dependencies(MiniMixer MiniMixerSandboxHost)
 

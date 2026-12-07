@@ -28,24 +28,17 @@ namespace sandbox
 {
 
 constexpr std::uint32_t kMagic = 0x424D534Du; // 'MSMB'
-constexpr std::uint32_t kProtocolVersion = 4; // v4：新增插件延迟上报
+constexpr std::uint32_t kProtocolVersion = 5; // v5：移除槽内未使用的参数队列
 
 constexpr int kChannelCount = 2;
 constexpr int kMaxBlockSize = 2048;
 constexpr int kSlotCount = 2;               // 双槽乒乓
-constexpr int kMaxParamPoints = 64;
 constexpr int kMaxErrorBytes = 1024;
 
 // SharedHeader::stateFlags 位定义
 constexpr std::uint32_t kStateHostReady = 1u << 0;  // 宿主已加载插件并可处理
 constexpr std::uint32_t kStateHostFailed = 1u << 1; // 宿主初始化失败
 constexpr std::uint32_t kStateBypassed = 1u << 2;   // 客户端处于旁通状态
-
-struct ParamPoint
-{
-    std::uint32_t id = 0;
-    float value = 0.0f;
-};
 
 // ---- 控制通道 ---------------------------------------------------------------
 // 复用同一块共享内存做请求 / 应答：客户端写请求 → control.requestSeq 自增 →
@@ -59,8 +52,6 @@ enum class ControlCommand : std::uint32_t
     loadState = 5,
     openEditor = 6,
     closeEditor = 7,
-    embedEditor = 8,   // result = 父窗口句柄，viewWidth/viewHeight = 父客户区尺寸
-    detachEditor = 9,  // 还原为宿主内的独立顶层窗口
 };
 
 enum class ControlStatus : std::uint32_t
@@ -84,8 +75,8 @@ struct alignas (64) ControlBlock
     std::atomic<float> paramValue { 0.0f };
     std::atomic<std::uint32_t> payloadSize { 0 }; // 请求写入字节数 / 响应返回字节数
     std::atomic<std::uint64_t> result { 0 };      // 整数结果（参数数量、编辑器窗口句柄等）
-    std::atomic<std::uint32_t> viewWidth { 0 };   // embedEditor：目标父窗口客户区宽度
-    std::atomic<std::uint32_t> viewHeight { 0 };  // embedEditor：目标父窗口客户区高度
+    std::atomic<std::uint32_t> viewWidth { 0 };   // openEditor 响应：插件自报编辑器宽度
+    std::atomic<std::uint32_t> viewHeight { 0 };  // openEditor 响应：插件自报编辑器高度
 
     // 双向复用：请求携带状态字节，响应写回状态字节。
     std::uint8_t payload[kMaxStateBytes];
@@ -97,8 +88,6 @@ struct alignas (64) AudioSlot
     std::atomic<std::uint32_t> seq { 0 };
     std::atomic<std::uint32_t> numSamples { 0 };
     std::atomic<std::uint32_t> flags { 0 };
-    std::atomic<std::uint32_t> paramCount { 0 };
-    ParamPoint params[kMaxParamPoints];
 
     // 输入与输出分开存放：插件 process 需要独立的输入 / 输出缓冲。
     // 处理完由客户端一次 memcpy 拷回，实时线程内零分配。
