@@ -36,7 +36,6 @@ Driver/MiniMixerWdm/  WDM 虚拟音频驱动源码（WDK 工程，可选构建�
 Tools/                ASIOVADPRO 安装脚本与探测工具
 JuceLibraryCode/      JUCE 模块包含文件
 patches/              JUCE 补丁
-docs/                 设计与开发计划文档
 ```
 
 ## 构建

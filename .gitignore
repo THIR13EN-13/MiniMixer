@@ -27,9 +27,6 @@ CMakeUserPresets.json
 MiniMixer_release.zip
 MiniMixer.zip
 
-# ---- 内部规划文档，不公开 ----
-docs/
-
 # ---- 驱动编译输出（源码与 INF 仍保留在版本库中）----
 Driver/MiniMixerWdm/x64/
 Driver/**/Release/
