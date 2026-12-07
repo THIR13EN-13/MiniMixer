@@ -144,6 +144,11 @@ struct MixerTrack
     juce::AudioProcessorGraph::Node::Ptr outputMeterNode;
     juce::AudioProcessorGraph::Node::Ptr outputMonoNode;
 
+    /** 同源及发送链路的延迟补偿节点。 */
+    juce::AudioProcessorGraph::Node::Ptr inputCompensationNode;
+    juce::AudioProcessorGraph::Node::Ptr routeCompensationNode;
+    juce::AudioProcessorGraph::Node::Ptr outputCompensationNode;
+
     /** 录音采集节点（硬件输入之后、输入电平表之前，仅带硬件输入的轨道）。 */
     juce::AudioProcessorGraph::Node::Ptr recordTapNode;
 

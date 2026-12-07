@@ -133,16 +133,54 @@ private:
 };
 
 //==============================================================================
+/** 可动态调整的整数采样延迟线，用于同源轨道及发送链路补偿。
+    扩容在消息线程完成，旧缓冲区保留到节点销毁，音频线程不分配内存。 */
+class LatencyCompensationProcessor  : public juce::AudioProcessor
+{
+public:
+    LatencyCompensationProcessor();
+
+    const juce::String getName() const override { return "Latency Compensation"; }
+    void prepareToPlay (double sampleRate, int maximumExpectedSamplesPerBlock) override;
+    void releaseResources() override;
+    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
+    double getTailLengthSeconds() const override { return 0.0; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+    bool hasEditor() const override { return false; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+    void getStateInformation (juce::MemoryBlock&) override {}
+    void setStateInformation (const void*, int) override {}
+
+    void setDelaySamples (int newDelaySamples);
+    int getDelaySamples() const noexcept;
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+
+private:
+    struct DelayState;
+
+    std::atomic<DelayState*> currentState { nullptr };
+    std::vector<std::unique_ptr<DelayState>> states;
+    std::atomic<int> delaySamples { 0 };
+    int initialBufferSize = 1024;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LatencyCompensationProcessor)
+};
+
+//==============================================================================
 /** 发送增益节点：把推子后的信号按发送电平送入目标轨道。 */
-class SendGainProcessor  : public juce::AudioProcessor
+class SendGainProcessor  : public LatencyCompensationProcessor
 {
 public:
     SendGainProcessor();
 
     const juce::String getName() const override { return "Send Gain"; }
-    void prepareToPlay (double /*sampleRate*/, int /*maximumExpectedSamplesPerBlock*/) override {}
-    void releaseResources() override {}
-    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midiMessages*/) override;
+    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
     double getTailLengthSeconds() const override { return 0.0; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -475,14 +513,11 @@ private:
     /** 计算并刷新底部显示的总延迟（输入缓冲 + 效果链 + 输出缓冲）。 */
     void updateLatencyDisplay();
 
-    /** 所有最终能到达输出的轨道中，最长一条端到端激活效果链的插件延迟（采样）。
-        递归串联 outputTrackIndex 指向的下游轨；旁路或崩溃的插件不计入。
-        用于"输入→效果链→输出"真实往返延迟显示。 */
-    int getMaxActivePluginChainLatency() const;
+    /** 按同源输入与发送拓扑计算并应用真实音频延迟补偿。 */
+    void updateLatencyCompensation();
 
-    /** 递归计算单条轨的端到端效果链延迟：自身链 + 下游目标轨（outputTrackIndex）。
-        visited 用于防止路由环路；静音轨返回 0。 */
-    int computeEndToEndChainLatency (const MixerTrack& track, std::set<int>& visited) const;
+    /** 当前所有可闻输出中最长的端到端链路延迟，包含同步补偿。 */
+    int getMaxActivePluginChainLatency() const;
 
     //==============================================================================
     // 蓝牙 loopback 生命周期管理
@@ -670,6 +705,7 @@ private:
     /** 底部右侧的音频总延迟显示。 */
     juce::Label latencyLabel;
     double lastLatencyUpdateMs = 0.0;
+    int activeChainLatencySamples = 0;
 
     // 顶部菜单按钮（轨道增删等操作集中于此）
     class MenuButton : public juce::Button

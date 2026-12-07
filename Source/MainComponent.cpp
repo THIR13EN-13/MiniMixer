@@ -243,10 +243,128 @@ bool InputTrimProcessor::isBusesLayoutSupported (const BusesLayout& layouts) con
 }
 
 //==============================================================================
-SendGainProcessor::SendGainProcessor()
+struct LatencyCompensationProcessor::DelayState
+{
+    DelayState (int numChannels, int newCapacity)
+        : delayBuffer (numChannels, newCapacity), capacity (newCapacity)
+    {
+        jassert (juce::isPowerOfTwo (capacity));
+        delayBuffer.clear();
+    }
+
+    juce::AudioBuffer<float> delayBuffer;
+    int capacity = 0;
+    int writePosition = 0;
+};
+
+LatencyCompensationProcessor::LatencyCompensationProcessor()
     : juce::AudioProcessor (juce::AudioProcessor::BusesProperties()
                                 .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                                 .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+{
+}
+
+void LatencyCompensationProcessor::prepareToPlay (double /*sampleRate*/,
+                                                  int maximumExpectedSamplesPerBlock)
+{
+    initialBufferSize = juce::nextPowerOfTwo (juce::jmax (1024, maximumExpectedSamplesPerBlock * 2));
+
+    const int requestedDelay = delaySamples.load (std::memory_order_acquire);
+    const int capacity = requestedDelay > 0
+                             ? juce::nextPowerOfTwo (juce::jmax (initialBufferSize, requestedDelay + 1))
+                             : initialBufferSize;
+
+    currentState.store (nullptr, std::memory_order_release);
+    states.clear();
+
+    auto state = std::make_unique<DelayState> (juce::jmax (2, getTotalNumOutputChannels()), capacity);
+    currentState.store (state.get(), std::memory_order_release);
+    states.push_back (std::move (state));
+}
+
+void LatencyCompensationProcessor::releaseResources()
+{
+    currentState.store (nullptr, std::memory_order_release);
+    states.clear();
+}
+
+void LatencyCompensationProcessor::setDelaySamples (int newDelaySamples)
+{
+    newDelaySamples = juce::jmax (0, newDelaySamples);
+
+    if (delaySamples.load (std::memory_order_relaxed) == newDelaySamples)
+        return;
+
+    auto* state = currentState.load (std::memory_order_acquire);
+
+    if (newDelaySamples > 0 && (state == nullptr || newDelaySamples >= state->capacity))
+    {
+        const int capacity = juce::nextPowerOfTwo (juce::jmax (initialBufferSize, newDelaySamples + 1));
+        auto newState = std::make_unique<DelayState> (juce::jmax (2, getTotalNumOutputChannels()), capacity);
+
+        // 先发布足够大的缓冲区，再发布新延迟；旧缓冲区由 states 保留，
+        // 即使音频线程正在读取也无需等待或释放内存。
+        currentState.store (newState.get(), std::memory_order_release);
+        states.push_back (std::move (newState));
+    }
+
+    delaySamples.store (newDelaySamples, std::memory_order_release);
+}
+
+int LatencyCompensationProcessor::getDelaySamples() const noexcept
+{
+    return delaySamples.load (std::memory_order_relaxed);
+}
+
+void LatencyCompensationProcessor::processBlock (juce::AudioBuffer<float>& buffer,
+                                                 juce::MidiBuffer& /*midiMessages*/)
+{
+    const int delay = delaySamples.load (std::memory_order_acquire);
+    auto* state = currentState.load (std::memory_order_acquire);
+
+    if (state == nullptr || buffer.getNumSamples() == 0)
+        return;
+
+    jassert (delay >= 0 && delay < state->capacity);
+
+    const int numChannels = juce::jmin (buffer.getNumChannels(), state->delayBuffer.getNumChannels());
+    const int numSamples = buffer.getNumSamples();
+    const int capacityMask = state->capacity - 1;
+    int writePosition = state->writePosition;
+
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        const int readPosition = (writePosition + state->capacity - delay) & capacityMask;
+
+        for (int channel = 0; channel < numChannels; ++channel)
+        {
+            auto* audio = buffer.getWritePointer (channel);
+            auto* history = state->delayBuffer.getWritePointer (channel);
+            const auto input = audio[sample];
+            history[writePosition] = input;
+
+            if (delay > 0)
+                audio[sample] = history[readPosition];
+        }
+
+        writePosition = (writePosition + 1) & capacityMask;
+    }
+
+    state->writePosition = writePosition;
+}
+
+bool LatencyCompensationProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto input = layouts.getMainInputChannelSet();
+    const auto output = layouts.getMainOutputChannelSet();
+
+    return input == output
+           && (input == juce::AudioChannelSet::mono()
+               || input == juce::AudioChannelSet::stereo());
+}
+
+//==============================================================================
+SendGainProcessor::SendGainProcessor()
 {
 }
 
@@ -263,8 +381,10 @@ void SendGainProcessor::setPan (float newPan)
     pan.set (juce::jlimit (-1.0f, 1.0f, newPan));
 }
 
-void SendGainProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midiMessages*/)
+void SendGainProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
+    LatencyCompensationProcessor::processBlock (buffer, midiMessages);
+
     const auto sendGain = gain.get();
     const auto p = pan.get();
     const auto leftGain = sendGain * (p <= 0.0f ? 1.0f : 1.0f - p);
@@ -1881,74 +2001,312 @@ void MainComponent::timerCallback()
 }
 
 //==============================================================================
-int MainComponent::computeEndToEndChainLatency (const MixerTrack& track,
-                                                 std::set<int>& visited) const
+void MainComponent::updateLatencyCompensation()
 {
-    // 环路防护：路由可能成环，已访问过的轨不再重复计入。
-    if (visited.find (track.index) != visited.end())
-        return 0;
+    const int numTracks = static_cast<int> (tracks.size());
+    activeChainLatencySamples = 0;
 
-    visited.insert (track.index);
+    if (numTracks == 0)
+        return;
 
-    // 静音轨信号到不了输出，整条路径不计入。
-    if (track.muted)
-        return 0;
-
-    int chain = 0;
-
-    // 自身效果链：旁路在图里是直通、崩溃插件不处理音频，都不加延迟。
-    for (int slot = 0; slot < maxNumPluginSlots; ++slot)
+    auto setNodeDelay = [] (const juce::AudioProcessorGraph::Node::Ptr& node, int samples)
     {
-        const auto& slotNode = track.pluginSlotNodes[static_cast<size_t> (slot)];
+        if (node != nullptr)
+            if (auto* delay = dynamic_cast<LatencyCompensationProcessor*> (node->getProcessor()))
+                delay->setDelaySamples (samples);
+    };
 
-        if (slotNode == nullptr
-            || track.slotStates[static_cast<size_t> (slot)].bypassed)
-            continue;
+    std::vector<int> ownLatency (static_cast<size_t> (numTracks), 0);
+    std::vector<int> arrivalLatency (static_cast<size_t> (numTracks), 0);
+    std::vector<int> inputTargetLatency (static_cast<size_t> (numTracks), 0);
+    std::vector<int> mainRouteDestination (static_cast<size_t> (numTracks), -1);
+    std::vector<std::vector<int>> incoming (static_cast<size_t> (numTracks));
+    std::vector<std::vector<int>> outgoing (static_cast<size_t> (numTracks));
+    std::vector<int> inDegree (static_cast<size_t> (numTracks), 0);
+    std::vector<int> parents (static_cast<size_t> (numTracks));
 
-        if (auto* plugin = dynamic_cast<PluginNode*> (slotNode->getProcessor()))
+    for (int i = 0; i < numTracks; ++i)
+    {
+        parents[static_cast<size_t> (i)] = i;
+        const auto& track = *tracks[static_cast<size_t> (i)];
+
+        for (int slot = 0; slot < maxNumPluginSlots; ++slot)
         {
-            if (plugin->hasCrashed())
+            const auto& slotNode = track.pluginSlotNodes[static_cast<size_t> (slot)];
+
+            if (slotNode == nullptr || track.slotStates[static_cast<size_t> (slot)].bypassed)
                 continue;
 
-            chain += plugin->getReportedLatencySamples()
-                     + plugin->getBridgeLatencySamples();
+            if (auto* plugin = dynamic_cast<PluginNode*> (slotNode->getProcessor()))
+            {
+                if (! plugin->hasCrashed())
+                    ownLatency[static_cast<size_t> (i)] += plugin->getReportedLatencySamples()
+                                                          + plugin->getBridgeLatencySamples();
+            }
         }
     }
 
-    // 串联下游：输出到其它轨（如主 BUS）时，信号还会经过目标轨的效果链。
-    if (track.outputTrackIndex >= 0)
+    auto findRoot = [&parents] (int index)
     {
-        if (auto* dest = getTrack (track.outputTrackIndex))
-            chain += computeEndToEndChainLatency (*dest, visited);
+        while (parents[static_cast<size_t> (index)] != index)
+        {
+            parents[static_cast<size_t> (index)] = parents[static_cast<size_t> (parents[static_cast<size_t> (index)])];
+            index = parents[static_cast<size_t> (index)];
+        }
+
+        return index;
+    };
+
+    auto unite = [&] (int a, int b)
+    {
+        a = findRoot (a);
+        b = findRoot (b);
+
+        if (a != b)
+            parents[static_cast<size_t> (b)] = a;
+    };
+
+    auto hasSameInput = [] (const MixerTrack& a, const MixerTrack& b)
+    {
+        if (! a.hasDeviceInput() || ! b.hasDeviceInput())
+            return false;
+
+        if (a.asioVadProInputDeviceId.isNotEmpty() || b.asioVadProInputDeviceId.isNotEmpty())
+            return a.asioVadProInputDeviceId.isNotEmpty()
+                   && a.asioVadProInputDeviceId == b.asioVadProInputDeviceId;
+
+        if (a.useBluetoothInput || b.useBluetoothInput)
+            return a.useBluetoothInput && b.useBluetoothInput
+                   && a.bluetoothDeviceId == b.bluetoothDeviceId;
+
+        return a.inputChannelOffset == b.inputChannelOffset
+               && a.monoInput == b.monoInput;
+    };
+
+    for (int a = 0; a < numTracks; ++a)
+        for (int b = a + 1; b < numTracks; ++b)
+            if (hasSameInput (*tracks[static_cast<size_t> (a)], *tracks[static_cast<size_t> (b)]))
+                unite (a, b);
+
+    auto isTrackRouteConnected = [&] (int source, int destination)
+    {
+        return source >= 0 && destination >= 0
+               && source < numTracks && destination < numTracks
+               && source != destination
+               && ! wouldCreateRoutingCycle (source, destination);
+    };
+
+    auto addRoute = [&] (int source, int destination, bool carriesAudio)
+    {
+        outgoing[static_cast<size_t> (source)].push_back (destination);
+        ++inDegree[static_cast<size_t> (destination)];
+
+        if (carriesAudio)
+        {
+            incoming[static_cast<size_t> (destination)].push_back (source);
+            unite (source, destination);
+        }
+    };
+
+    for (int source = 0; source < numTracks; ++source)
+    {
+        const auto& track = *tracks[static_cast<size_t> (source)];
+        const int mainDestination = track.outputTrackIndex;
+
+        if (isTrackRouteConnected (source, mainDestination))
+        {
+            mainRouteDestination[static_cast<size_t> (source)] = mainDestination;
+            addRoute (source, mainDestination, true);
+        }
+
+        for (const auto& send : track.sends)
+        {
+            if (send.outputDeviceTarget != 0 || send.targetSlotIndex >= 0)
+                continue;
+
+            if (isTrackRouteConnected (source, send.targetTrackIndex))
+                addRoute (source, send.targetTrackIndex, send.enabled);
+        }
     }
 
-    return chain;
+    std::vector<int> order;
+    order.reserve (static_cast<size_t> (numTracks));
+    std::vector<int> ready;
+
+    for (int i = 0; i < numTracks; ++i)
+        if (inDegree[static_cast<size_t> (i)] == 0)
+            ready.push_back (i);
+
+    while (! ready.empty())
+    {
+        const int current = ready.back();
+        ready.pop_back();
+        order.push_back (current);
+
+        for (const int destination : outgoing[static_cast<size_t> (current)])
+            if (--inDegree[static_cast<size_t> (destination)] == 0)
+                ready.push_back (destination);
+    }
+
+    if (static_cast<int> (order.size()) != numTracks)
+    {
+        for (const auto& track : tracks)
+        {
+            setNodeDelay (track->inputCompensationNode, 0);
+            setNodeDelay (track->routeCompensationNode, 0);
+            setNodeDelay (track->outputCompensationNode, 0);
+
+            for (const auto& sendNode : track->sendNodes)
+                setNodeDelay (sendNode, 0);
+        }
+
+        return;
+    }
+
+    std::vector<bool> hasSignal (static_cast<size_t> (numTracks), false);
+
+    for (const int index : order)
+    {
+        const auto& track = *tracks[static_cast<size_t> (index)];
+        bool hasInputSignal = track.hasDeviceInput();
+        int inputTarget = 0;
+
+        for (const int source : incoming[static_cast<size_t> (index)])
+        {
+            if (! hasSignal[static_cast<size_t> (source)])
+                continue;
+
+            hasInputSignal = true;
+            inputTarget = juce::jmax (inputTarget, arrivalLatency[static_cast<size_t> (source)]);
+        }
+
+        inputTargetLatency[static_cast<size_t> (index)] = inputTarget;
+        arrivalLatency[static_cast<size_t> (index)] = inputTarget + ownLatency[static_cast<size_t> (index)];
+        hasSignal[static_cast<size_t> (index)] = hasInputSignal && ! track.muted;
+    }
+
+    auto isMainDeviceOutputConnected = [&] (const MixerTrack& track)
+    {
+        if (track.outputDeviceTarget == 4)
+            return false;
+
+        auto destination = track.outputDeviceTarget == 5
+                               ? asioVadProRouter.getOutputNode (track.asioVadProOutputDeviceId)
+                               : outputNode;
+
+        if (destination == nullptr)
+            return false;
+
+        const int offset = track.outputDeviceTarget == 1 ? track.outputChannelOffset : 0;
+        const int channels = track.monoOutput ? 1 : 2;
+        return offset >= 0 && offset + channels <= destination->getProcessor()->getTotalNumInputChannels();
+    };
+
+    auto isSendDeviceOutputConnected = [&] (const TrackSend& send)
+    {
+        auto destination = send.outputDeviceTarget == 1 ? outputNode
+                           : send.outputDeviceTarget == 5
+                               ? asioVadProRouter.getOutputNode (send.asioVadProOutputDeviceId)
+                               : juce::AudioProcessorGraph::Node::Ptr {};
+
+        if (destination == nullptr)
+            return false;
+
+        const int offset = send.outputDeviceTarget == 1 ? send.outputChannelOffset : 0;
+        return offset >= 0 && offset + 1 < destination->getProcessor()->getTotalNumInputChannels();
+    };
+
+    std::vector<int> groupTargetLatency (static_cast<size_t> (numTracks), 0);
+    int longestChain = 0;
+
+    auto includeOutput = [&] (int index)
+    {
+        if (! hasSignal[static_cast<size_t> (index)])
+            return;
+
+        const int root = findRoot (index);
+        auto& target = groupTargetLatency[static_cast<size_t> (root)];
+        target = juce::jmax (target, arrivalLatency[static_cast<size_t> (index)]);
+        longestChain = juce::jmax (longestChain, target);
+    };
+
+    for (int i = 0; i < numTracks; ++i)
+    {
+        const auto& track = *tracks[static_cast<size_t> (i)];
+
+        if (mainRouteDestination[static_cast<size_t> (i)] < 0
+            && isMainDeviceOutputConnected (track))
+            includeOutput (i);
+
+        for (const auto& send : track.sends)
+            if (send.enabled && send.outputDeviceTarget != 0 && isSendDeviceOutputConnected (send))
+                includeOutput (i);
+    }
+
+    for (int i = 0; i < numTracks; ++i)
+    {
+        const auto& track = *tracks[static_cast<size_t> (i)];
+        const int root = findRoot (i);
+        const int groupTarget = groupTargetLatency[static_cast<size_t> (root)];
+
+        setNodeDelay (track.inputCompensationNode,
+                      track.hasDeviceInput() ? inputTargetLatency[static_cast<size_t> (i)] : 0);
+
+        int outputDelay = 0;
+
+        if (hasSignal[static_cast<size_t> (i)]
+            && mainRouteDestination[static_cast<size_t> (i)] < 0
+            && isMainDeviceOutputConnected (track))
+            outputDelay = groupTarget - arrivalLatency[static_cast<size_t> (i)];
+
+        setNodeDelay (track.outputCompensationNode, juce::jmax (0, outputDelay));
+
+        int routeDelay = 0;
+        const int mainDestination = mainRouteDestination[static_cast<size_t> (i)];
+
+        if (mainDestination >= 0 && hasSignal[static_cast<size_t> (i)])
+            routeDelay = inputTargetLatency[static_cast<size_t> (mainDestination)]
+                         - arrivalLatency[static_cast<size_t> (i)];
+
+        setNodeDelay (track.routeCompensationNode, juce::jmax (0, routeDelay));
+
+        for (size_t s = 0; s < track.sends.size() && s < track.sendNodes.size(); ++s)
+        {
+            const auto& send = track.sends[s];
+            int sendDelay = 0;
+
+            if (send.enabled && hasSignal[static_cast<size_t> (i)])
+            {
+                if (send.outputDeviceTarget != 0)
+                {
+                    if (isSendDeviceOutputConnected (send))
+                        sendDelay = groupTarget - arrivalLatency[static_cast<size_t> (i)];
+                }
+                else if (send.targetSlotIndex < 0
+                         && isTrackRouteConnected (i, send.targetTrackIndex))
+                {
+                    sendDelay = inputTargetLatency[static_cast<size_t> (send.targetTrackIndex)]
+                                - arrivalLatency[static_cast<size_t> (i)];
+                }
+            }
+
+            setNodeDelay (track.sendNodes[s], juce::jmax (0, sendDelay));
+        }
+    }
+
+    activeChainLatencySamples = longestChain;
 }
 
 int MainComponent::getMaxActivePluginChainLatency() const
 {
-    int maxChain = 0;
-
-    for (const auto& track : tracks)
-    {
-        if (track == nullptr)
-            continue;
-
-        // 无输出（outputDeviceTarget == 4）的轨信号到不了任何设备，不计入。
-        // ASIOVADPRO（5）等其它输出目标仍有可闻信号，其效果链延迟照常统计。
-        if (track->outputDeviceTarget == 4)
-            continue;
-
-        std::set<int> visited;
-        maxChain = juce::jmax (maxChain, computeEndToEndChainLatency (*track, visited));
-    }
-
-    return maxChain;
+    return activeChainLatencySamples;
 }
 
 //==============================================================================
 void MainComponent::updateLatencyDisplay()
 {
+    updateLatencyCompensation();
+
     auto* device = audioDeviceManager.getCurrentAudioDevice();
     auto sampleRate = device != nullptr ? device->getCurrentSampleRate() : 44100.0;
 
@@ -3517,12 +3875,15 @@ MixerTrack* MainComponent::createTrack (int index, const juce::String& name,
 
     track->inputTrimNode = audioGraph->addNode (std::make_unique<InputTrimProcessor>());
     track->monoToStereoNode = audioGraph->addNode (std::make_unique<MonoToStereoProcessor>());
+    track->routeCompensationNode = audioGraph->addNode (std::make_unique<LatencyCompensationProcessor>());
+    track->outputCompensationNode = audioGraph->addNode (std::make_unique<LatencyCompensationProcessor>());
 
     // 录音采集 / 回放节点：仅带硬件输入的轨道需要
     if (track->hasDeviceInput())
     {
         track->recordTapNode = audioGraph->addNode (std::make_unique<RecordTapProcessor>());
         track->playbackNode = audioGraph->addNode (std::make_unique<PlaybackProcessor>());
+        track->inputCompensationNode = audioGraph->addNode (std::make_unique<LatencyCompensationProcessor>());
     }
 
     track->outputMeterNode = audioGraph->addNode (std::make_unique<LevelMeterProcessor> (
@@ -3720,6 +4081,11 @@ void MainComponent::removeTrack (int index)
     audioGraph->removeNode (track->channelStripNode->nodeID);
     audioGraph->removeNode (track->outputMeterNode->nodeID);
     audioGraph->removeNode (track->outputMonoNode->nodeID);
+    audioGraph->removeNode (track->routeCompensationNode->nodeID);
+    audioGraph->removeNode (track->outputCompensationNode->nodeID);
+
+    if (track->inputCompensationNode != nullptr)
+        audioGraph->removeNode (track->inputCompensationNode->nodeID);
 
     // 录音采集 / 回放节点（删除轨道前已停止相关录音与回放）
     if (track->recordTapNode != nullptr)
@@ -4572,6 +4938,7 @@ void MainComponent::refreshSendConnections()
         }
     }
 
+    updateLatencyCompensation();
     audioGraph->rebuild();
 }
 
@@ -4893,6 +5260,7 @@ void MainComponent::applySends (int trackIndex, const std::vector<TrackSend>& se
 
     // 拖动电平期间不立即写盘，稍后统一保存
     pendingLayoutSaveTimeMs = juce::Time::getMillisecondCounterHiRes() + 800.0;
+    updateLatencyCompensation();
 
     int blockedCount = 0;
 
@@ -5221,6 +5589,7 @@ void MainComponent::trackMuteChanged (int trackIndex, bool muted)
             stripProcessor->setMuted (muted);
     }
 
+    updateLatencyCompensation();
 }
 
 //==============================================================================
@@ -5715,6 +6084,10 @@ void MainComponent::rebuildPluginChain()
         // BUS 轨没有硬件输入，只接收其它轨道的发送
         if (track->hasDeviceInput())
         {
+            auto inputDestination = track->inputCompensationNode != nullptr
+                                        ? track->inputCompensationNode
+                                        : track->inputMeterNode;
+
             if (track->asioVadProInputDeviceId.isNotEmpty())
             {
                 auto vadInputNode = asioVadProRouter.getInputNode (track->asioVadProInputDeviceId);
@@ -5723,27 +6096,27 @@ void MainComponent::rebuildPluginChain()
                     if (track->recordTapNode != nullptr)
                     {
                         connectNodes (*audioGraph, vadInputNode, track->recordTapNode, updateKind);
-                        connectNodes (*audioGraph, track->recordTapNode, track->inputMeterNode, updateKind);
+                        connectNodes (*audioGraph, track->recordTapNode, inputDestination, updateKind);
                     }
                     else
                     {
-                        connectNodes (*audioGraph, vadInputNode, track->inputMeterNode, updateKind);
+                        connectNodes (*audioGraph, vadInputNode, inputDestination, updateKind);
                     }
                 }
             }
             else if (track->useBluetoothInput)
             {
-                // 蓝牙音频输入：从 bluetoothLoopbackNode（stereo）接进 recordTapNode 或 inputMeterNode
+                // 蓝牙音频输入：从 bluetoothLoopbackNode（stereo）接进 recordTapNode 或输入补偿节点
                 if (bluetoothLoopbackNode != nullptr)
                 {
                     if (track->recordTapNode != nullptr)
                     {
                         connectNodes (*audioGraph, bluetoothLoopbackNode, track->recordTapNode, updateKind);
-                        connectNodes (*audioGraph, track->recordTapNode, track->inputMeterNode, updateKind);
+                        connectNodes (*audioGraph, track->recordTapNode, inputDestination, updateKind);
                     }
                     else
                     {
-                        connectNodes (*audioGraph, bluetoothLoopbackNode, track->inputMeterNode, updateKind);
+                        connectNodes (*audioGraph, bluetoothLoopbackNode, inputDestination, updateKind);
                     }
                 }
                 else if (track->recordTapNode != nullptr)
@@ -5755,22 +6128,28 @@ void MainComponent::rebuildPluginChain()
             {
                 connectNodesFromOffset (*audioGraph, inputNode, track->inputChannelOffset, srcCh,
                                         track->recordTapNode, updateKind);
-                connectNodes (*audioGraph, track->recordTapNode, track->inputMeterNode, updateKind);
+                connectNodes (*audioGraph, track->recordTapNode, inputDestination, updateKind);
             }
             else
             {
                 connectNodesFromOffset (*audioGraph, inputNode, track->inputChannelOffset, srcCh,
-                                        track->inputMeterNode, updateKind);
+                                        inputDestination, updateKind);
             }
+
+            if (track->inputCompensationNode != nullptr)
+                connectNodes (*audioGraph, track->inputCompensationNode, track->inputMeterNode, updateKind);
         }
 
         // 录音回放与硬件输入在输入电平表处求和，之后继续经过 trim 与插件链
         if (track->playbackNode != nullptr)
         {
+            auto playbackDestination = track->inputCompensationNode != nullptr
+                                           ? track->inputCompensationNode
+                                           : track->inputMeterNode;
             audioGraph->addConnection ({{ track->playbackNode->nodeID, 0 },
-                                        { track->inputMeterNode->nodeID, 0 }}, updateKind);
+                                        { playbackDestination->nodeID, 0 }}, updateKind);
             audioGraph->addConnection ({{ track->playbackNode->nodeID, srcCh > 1 ? 1 : 0 },
-                                        { track->inputMeterNode->nodeID, 1 }}, updateKind);
+                                        { playbackDestination->nodeID, 1 }}, updateKind);
         }
 
         connectNodes (*audioGraph, track->inputMeterNode, track->inputTrimNode, updateKind);
@@ -5894,7 +6273,10 @@ void MainComponent::rebuildPluginChain()
 
             if (destTrack != nullptr)
             {
-                connectNodes (*audioGraph, track->outputMeterNode, destTrack->inputMeterNode, updateKind);
+                connectNodes (*audioGraph, track->outputMeterNode,
+                              track->routeCompensationNode, updateKind);
+                connectNodes (*audioGraph, track->routeCompensationNode,
+                              destTrack->inputMeterNode, updateKind);
                 continue;
             }
         }
@@ -5911,12 +6293,14 @@ void MainComponent::rebuildPluginChain()
 
         if (destNode != nullptr)
         {
-            auto sourceNode = track->outputMeterNode;
+            connectNodes (*audioGraph, track->outputMeterNode,
+                          track->outputCompensationNode, updateKind);
+            auto sourceNode = track->outputCompensationNode;
             const int numChannels = track->monoOutput ? 1 : 2;
 
             if (track->monoOutput)
             {
-                connectNodes (*audioGraph, track->outputMeterNode,
+                connectNodes (*audioGraph, track->outputCompensationNode,
                               track->outputMonoNode, updateKind);
                 sourceNode = track->outputMonoNode;
             }
@@ -5937,6 +6321,7 @@ void MainComponent::rebuildPluginChain()
     }
 
     // 所有连接修改完成后一次性重建渲染序列
+    updateLatencyCompensation();
     audioGraph->rebuild();
     syncAsioVadProRoutes();
 }
@@ -6411,6 +6796,8 @@ void MainComponent::setSlotBypassState (int trackIndex, int slotIndex, bool shou
                     + (shouldBypass ? TRANS (" 旁通：开启") : TRANS (" 旁通：关闭"));
         statusLabel.setText (text, juce::dontSendNotification);
     }
+
+    updateLatencyCompensation();
 }
 
 //==============================================================================

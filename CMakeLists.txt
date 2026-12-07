@@ -405,6 +405,9 @@ endif()
 # ==============================================================================
 # 4. 主程序 MiniMixer (GUI app)
 # ==============================================================================
+set(MINIMIXER_OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../MiniMixer" CACHE PATH
+    "MiniMixer 主程序及随附文件的输出目录")
+
 # MiniMixer 主程序固定为 64 位。
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     juce_add_gui_app(MiniMixer
@@ -416,6 +419,17 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
         NEEDS_MIDI_OUTPUT       FALSE
         IS_MIDI_EFFECT          FALSE
         EDITOR_WANTS_KEYBOARD_FOCUS FALSE)
+
+    # 主程序和 POST_BUILD 随附文件统一直接输出到发布目录；显式设置各配置，
+    # 避免 Visual Studio 自动追加 Release/Debug 子目录。
+    set_target_properties(MiniMixer PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${MINIMIXER_OUTPUT_DIR}")
+
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        set_target_properties(MiniMixer PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${MINIMIXER_OUTPUT_DIR}")
+    endforeach()
 
     # 应用图标（Windows .ico）。JUCE 的 ICON_BIG 在 Windows 上会调用 juceaide 转换图片格式，
     # 因此这里直接生成 resources.rc 并链接，避免对输入格式的额外要求。
