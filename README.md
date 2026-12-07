@@ -66,8 +66,6 @@ cmake --build build --config Release
 
 MiniMixer 的虚拟声卡路由依赖公开签名的 **ASIOVADPRO** 驱动（ASIO Link Pro 派生）。该驱动为第三方二进制，**不随本仓库分发**，`CMakeLists.txt` 中引用的 `third_party/ASIOLinkProFIX-0.2/driver-variants/x64/4devices_8channels` 目录被 `.gitignore` 排除。缺少该目录时构建仍然成功，只是不会把驱动和安装脚本复制到输出目录。
 
-同理，本仓库不包含预编译发行的 `MiniMixer_release.zip`、驱动签名产物（`.sys` / `.cat`）与本地测试证书。
-
 ## 许可证
 
 本项目以 **GNU General Public License v3.0** 发布，见 [LICENSE](LICENSE)。
