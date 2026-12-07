@@ -19,7 +19,7 @@ namespace minimixer
 
     用于预设保存/加载与剪贴板：保存插件唯一标识、显示名称以及
     AudioProcessor::getStateInformation() 得到二进制状态。
-    bypassed 仅用于运行时状态与剪贴板标记，不写入预设文件。
+    bypassed 写入预设的 bypassed 属性；旧预设没有该属性时由加载方回退。
 */
 struct PluginSlotState
 {
@@ -32,7 +32,7 @@ struct PluginSlotState
     /** 用户自定义的槽位显示名称（空表示使用插件原名）。 */
     juce::String customName;
 
-    /** 槽位是否被旁通（仅运行时/剪贴板使用，不写入预设 XML）。 */
+    /** 槽位是否被旁通。 */
     bool bypassed = false;
 
     /** 插件私有状态（Base64 编码后写入 XML）。 */
@@ -61,6 +61,8 @@ struct PluginSlotState
         if (customName.isNotEmpty())
             xml->setAttribute ("customName", customName);
 
+        xml->setAttribute ("bypassed", bypassed ? 1 : 0);
+
         if (pluginState.getSize() > 0)
             xml->setAttribute ("state", pluginState.toBase64Encoding());
 
@@ -79,6 +81,9 @@ struct PluginSlotState
         pluginIdentifier = xml.getStringAttribute ("identifier");
         pluginName       = xml.getStringAttribute ("name");
         customName       = xml.getStringAttribute ("customName");
+
+        if (xml.hasAttribute ("bypassed"))
+            bypassed = xml.getBoolAttribute ("bypassed", false);
 
         auto stateString = xml.getStringAttribute ("state");
         if (stateString.isNotEmpty())

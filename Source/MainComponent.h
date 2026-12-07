@@ -215,7 +215,8 @@ struct PluginLoadSlot;
 enum class SlotBypassPolicy
 {
     existingBehavior,   /**< 保持现有逻辑：仅 holdToggle 模式考虑 defaultBypassed。 */
-    shortcutDefault     /**< 强制应用快捷键的 defaultBypassed（preset 加载使用）。 */
+    shortcutDefault,    /**< 强制应用快捷键的 defaultBypassed（preset 加载使用）。 */
+    fromState           /**< 直接使用状态里记录的 bypassed（预设带有该属性时）。 */
 };
 
 //==============================================================================
@@ -563,7 +564,8 @@ private:
 
     void saveTrackStateToXml (const MixerTrack& track, juce::XmlElement& trackXml);
     void loadTrackStateFromXml (MixerTrack& track, const juce::XmlElement& trackXml,
-                                SlotBypassPolicy bypassPolicy);
+                                SlotBypassPolicy bypassPolicy,
+                                bool restoreBypassFromState = false);
 
     PluginSlotState getSlotState (int trackIndex, int slotIndex);
     void applySlotState (int trackIndex, int slotIndex, const PluginSlotState& state,

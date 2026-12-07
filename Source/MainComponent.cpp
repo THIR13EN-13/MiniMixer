@@ -7560,7 +7560,11 @@ void MainComponent::processSlotLoadResults()
 
             setSlotBusyState (trackIndex, slotIndex, PluginSlotBusyState::none);
 
-            if (outcome->bypassPolicy == SlotBypassPolicy::shortcutDefault)
+            if (outcome->bypassPolicy == SlotBypassPolicy::fromState)
+                setSlotBypassState (trackIndex, slotIndex,
+                                    outcome->stateToRestore.has_value()
+                                        && outcome->stateToRestore->bypassed);
+            else if (outcome->bypassPolicy == SlotBypassPolicy::shortcutDefault)
                 applyShortcutDefaultBypass (trackIndex, slotIndex);
             else
                 applySlotBypassDefault (trackIndex, slotIndex);
@@ -7797,7 +7801,9 @@ void MainComponent::applySlotState (int trackIndex, int slotIndex, const PluginS
 
         track->slotStates[slotIndex] = state;
 
-        if (bypassPolicy == SlotBypassPolicy::shortcutDefault)
+        if (bypassPolicy == SlotBypassPolicy::fromState)
+            setSlotBypassState (trackIndex, slotIndex, state.bypassed);
+        else if (bypassPolicy == SlotBypassPolicy::shortcutDefault)
             applyShortcutDefaultBypass (trackIndex, slotIndex);
         else
             applySlotBypassDefault (trackIndex, slotIndex);
@@ -7877,7 +7883,8 @@ void MainComponent::saveTrackStateToXml (const MixerTrack& track, juce::XmlEleme
 
 //==============================================================================
 void MainComponent::loadTrackStateFromXml (MixerTrack& track, const juce::XmlElement& trackXml,
-                                           SlotBypassPolicy bypassPolicy)
+                                           SlotBypassPolicy bypassPolicy,
+                                           bool restoreBypassFromState)
 {
     if (auto* channelXml = trackXml.getChildByName ("ChannelStrip"))
     {
@@ -7970,7 +7977,10 @@ void MainComponent::loadTrackStateFromXml (MixerTrack& track, const juce::XmlEle
                 PluginSlotState state;
 
                 if (state.fromXml (*child))
-                    applySlotState (track.index, index, state, bypassPolicy);
+                    applySlotState (track.index, index, state,
+                                    restoreBypassFromState && child->hasAttribute ("bypassed")
+                                        ? SlotBypassPolicy::fromState
+                                        : bypassPolicy);
 
                 const int sidechainSource = child->getIntAttribute ("sidechain", -1);
                 track.slotSidechainTracks[static_cast<size_t> (index)] =
@@ -8110,7 +8120,7 @@ void MainComponent::loadPresetStateFromXml (const juce::XmlElement& parent, int 
                         track->outputChannelOffset = 0;
                 }
 
-                loadTrackStateFromXml (*track, *t, SlotBypassPolicy::shortcutDefault);
+                loadTrackStateFromXml (*track, *t, SlotBypassPolicy::shortcutDefault, true);
                 ++idx;
             }
         }
