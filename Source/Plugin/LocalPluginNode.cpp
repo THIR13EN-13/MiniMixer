@@ -9,12 +9,57 @@
 #include "LocalPluginNode.h"
 #include "PluginEditorWindow.h"
 
+#include <cstring>
+
 namespace minimixer
 {
 
 //==============================================================================
 namespace
 {
+
+/** 把沙箱宿主的 VST3 二进制容器转换为 JUCE VST3PluginState。 */
+bool convertSandboxVst3StateToJuce (const void* data, int sizeInBytes,
+                                    juce::MemoryBlock& converted)
+{
+    constexpr std::uint32_t expectedMagic = 0x33545356u; // 'VST3'
+    constexpr std::uint32_t expectedVersion = 1;
+    constexpr std::size_t headerSize = sizeof (std::uint32_t) * 4;
+
+    if (data == nullptr || sizeInBytes < static_cast<int> (headerSize))
+        return false;
+
+    const auto* bytes = static_cast<const std::uint8_t*> (data);
+    std::uint32_t magic = 0, version = 0, componentSize = 0, controllerSize = 0;
+    std::memcpy (&magic, bytes, sizeof (magic));
+    std::memcpy (&version, bytes + sizeof (std::uint32_t), sizeof (version));
+    std::memcpy (&componentSize, bytes + sizeof (std::uint32_t) * 2, sizeof (componentSize));
+    std::memcpy (&controllerSize, bytes + sizeof (std::uint32_t) * 3, sizeof (controllerSize));
+
+    if (magic != expectedMagic || version != expectedVersion)
+        return false;
+
+    const auto remaining = static_cast<std::size_t> (sizeInBytes) - headerSize;
+
+    if (componentSize > remaining
+        || static_cast<std::size_t> (controllerSize) != remaining - componentSize)
+        return false;
+
+    const juce::MemoryBlock componentState (bytes + headerSize, componentSize);
+    const juce::MemoryBlock controllerState (bytes + headerSize + componentSize, controllerSize);
+
+    juce::XmlElement state ("VST3PluginState");
+    state.createNewChildElement ("IComponent")->addTextElement (
+        componentState.toBase64Encoding());
+
+    if (controllerState.getSize() > 0)
+        state.createNewChildElement ("IEditController")->addTextElement (
+            controllerState.toBase64Encoding());
+
+    converted.reset();
+    juce::AudioProcessor::copyXmlToBinary (state, converted);
+    return converted.getSize() > 0;
+}
 
 juce::AudioChannelSet channelSetFromCount (uint32_t numChannels)
 {
@@ -368,6 +413,15 @@ void LocalPluginNode::setStateInformation (const void* data, int sizeInBytes)
 {
     if (data == nullptr || sizeInBytes <= 0)
         return;
+
+    // 沙箱与进程内预设互通：沙箱保存的是原生 VST3 容器，JUCE 插件需要 XML 状态。
+    juce::MemoryBlock convertedState;
+
+    if (convertSandboxVst3StateToJuce (data, sizeInBytes, convertedState))
+    {
+        data = convertedState.getData();
+        sizeInBytes = static_cast<int> (convertedState.getSize());
+    }
 
     if (plugin != nullptr)
     {

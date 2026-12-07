@@ -468,7 +468,8 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     endif()
 
     if(WIN32)
-        add_dependencies(MiniMixer ToneGeneratorNative LimiterNative MiniMixerVST3_VST3)
+        # 主程序只随附两个原生效果器；MiniMixer.vst3 保留独立目标，按需单独构建。
+        add_dependencies(MiniMixer ToneGeneratorNative LimiterNative)
     endif()
 
     # 随主程序部署：两个原生 VST3 均为单文件，直接复制。

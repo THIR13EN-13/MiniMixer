@@ -74,8 +74,7 @@ using minimixer::sandbox::SharedHeader;
 
 namespace
 {
-constexpr int kHostSpinIterations = 60000; // 空闲时自旋预算，约 100~200 µs
-constexpr DWORD kHostIdleWaitMs = 1;
+constexpr int kHostSpinIterations = 2048; // 事件等待前短暂抢跑；避免长 PAUSE 在新型 CPU 上形成毫秒级空转
 
 struct HostOptions
 {
@@ -871,18 +870,28 @@ int wmain (int argc, wchar_t** argv)
             if (changed)
                 continue;
 
-            HANDLE waitHandles[2] {};
+            HANDLE waitHandles[3] {};
             DWORD waitCount = 0;
             if (requestEvent != nullptr)
                 waitHandles[waitCount++] = requestEvent;
             if (controlEvent != nullptr)
                 waitHandles[waitCount++] = controlEvent;
-            if (waitCount == 0 && parent != nullptr)
-            {
+            if (parent != nullptr)
                 waitHandles[waitCount++] = parent;
-            }
+
             if (waitCount > 0)
-                WaitForMultipleObjects (waitCount, waitHandles, FALSE, kHostIdleWaitMs);
+            {
+                // 每块最多自旋一次，之后完全由事件唤醒，不再每 1ms 超时重 spin。
+                // 正常音频仍保留短自旋；空闲时没有周期性唤醒。
+                // 父进程句柄也参与等待，保证主程序退出能立即结束空闲宿主。
+                // 音频事件打开失败时保留 1ms 轮询回退，避免共享序号无法唤醒。
+                const DWORD waitMs = requestEvent != nullptr ? INFINITE : 1;
+                WaitForMultipleObjects (waitCount, waitHandles, FALSE, waitMs);
+            }
+            else
+            {
+                Sleep (1);
+            }
             continue;
         }
 
