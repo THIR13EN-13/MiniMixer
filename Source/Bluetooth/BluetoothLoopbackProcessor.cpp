@@ -47,6 +47,9 @@ public:
 
         hr = CoCreateInstance (kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**) &enumerator);
 
+        if (enumerator == nullptr)
+            goto cleanup;
+
         // 策略：
         // 1. 显式 endpointId → 直接用
         // 2. 否则 → 遍历所有蓝牙 capture 端点，循环重试 Activate（直到手机开始播放）
@@ -171,10 +174,28 @@ public:
         }
 
 
+        // 兜底（loopback）/显式端点路径都还没有创建 IAudioClient：
+        // 这里从已选端点激活，否则下面的 GetMixFormat 会解引用空指针。
+        if (audioClient == nullptr)
+        {
+            if (device == nullptr)
+                goto cleanup;
+
+            IAudioClient* pAC = nullptr;
+            if (FAILED (device->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr,
+                                          reinterpret_cast<void**> (&pAC)))
+                || pAC == nullptr)
+                goto cleanup;
+
+            audioClient = pAC;
+        }
+
         REFERENCE_TIME hnsRequestedDuration = 10000000;
 
         // 用端点原生格式 Initialize！蓝牙 capture 端点只接受自己的原生采样率！
         hr = audioClient->GetMixFormat (&mixFormat);
+        if (FAILED (hr) || mixFormat == nullptr)
+            goto cleanup;
         {
             char buf[256];
             sprintf (buf, "Endpoint native: %dch %dHz", mixFormat->nChannels, mixFormat->nSamplesPerSec);
