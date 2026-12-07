@@ -48,6 +48,8 @@ public:
     const PluginDescription& description() const;
     bool process (const float* const* inputs, float* const* outputs, Steinberg::int32 numSamples);
     int parameterCount() const;
+    /** 插件上报的处理延迟（采样）。 */
+    int latencySamples() const;
     bool setParameter (Steinberg::Vst::ParamID parameterId, double normalizedValue);
     std::vector<std::uint8_t> getState();
     bool setState (const std::vector<std::uint8_t>& state);

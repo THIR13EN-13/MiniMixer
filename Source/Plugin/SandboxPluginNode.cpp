@@ -7,6 +7,7 @@
 */
 
 #include "SandboxPluginNode.h"
+#include "../Settings/AppSettings.h"
 
 #include <cmath>
 #include <cstring>
@@ -20,81 +21,13 @@ namespace
 
 using sandbox::SandboxClient;
 
-/** 编辑器窗口的内容区：插件界面由宿主进程绘制后嵌入到这里。 */
-class SandboxEditorContent final : public juce::Component
+/** 沙箱诊断日志：写入主程序同目录，便于排查插件在沙箱中的加载问题。 */
+void appendSandboxLog (const juce::String& text)
 {
-public:
-    std::function<void()> resizedCallback;
-
-    void resized() override
-    {
-        if (resizedCallback != nullptr)
-            resizedCallback();
-    }
-
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (juce::Colour (0xff1b1b1b));
-    }
-};
-
-/** 承载宿主编辑器窗口的顶层窗口。
-    关闭时只通知节点，由节点负责让宿主销毁编辑器并回收本窗口。 */
-class SandboxEditorWindow final : public juce::DocumentWindow
-{
-public:
-    SandboxEditorWindow (SandboxClient& clientToUse, const juce::String& windowName,
-                         int width, int height, std::function<void()> closeCallback)
-        : juce::DocumentWindow (windowName, juce::Colour (0xff1b1b1b),
-                                juce::DocumentWindow::closeButton),
-          client (clientToUse),
-          onClose (std::move (closeCallback))
-    {
-        setUsingNativeTitleBar (true);
-
-        auto* content = new SandboxEditorContent();
-        content->resizedCallback = [this] { applyEmbed(); };
-        setContentOwned (content, false);
-        setResizable (true, false);
-        centreWithSize (juce::jmax (240, width), juce::jmax (180, height));
-        setVisible (true);
-
-        // 窗口句柄在真正显示之后才存在，下一轮消息循环里完成首次嵌入。
-        juce::MessageManager::callAsync (
-            [safe = juce::Component::SafePointer<SandboxEditorWindow> (this)]
-            {
-                if (auto* window = safe.getComponent())
-                    window->applyEmbed();
-            });
-    }
-
-    void closeButtonPressed() override
-    {
-        if (onClose != nullptr)
-            onClose();
-    }
-
-    /** 把宿主里的编辑器窗口嵌到本窗口客户区，并跟随内容区尺寸。 */
-    void applyEmbed()
-    {
-        auto* content = getContentComponent();
-        auto* peer = getPeer();
-
-        if (content == nullptr || peer == nullptr)
-            return;
-
-        const auto handle = static_cast<std::uint64_t> (
-            reinterpret_cast<std::uintptr_t> (peer->getNativeHandle()));
-
-        client.embedEditor (handle,
-                            juce::jmax (1, content->getWidth()),
-                            juce::jmax (1, content->getHeight()));
-    }
-
-private:
-    SandboxClient& client;
-    std::function<void()> onClose;
-};
+    const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                          .getParentDirectory().getChildFile ("MiniMixerSandbox.log");
+    file.appendText (juce::Time::getCurrentTime().toString (true, true) + "  " + text + "\n");
+}
 
 constexpr int kSandboxMaxBlockSize = sandbox::kMaxBlockSize; // 协议里每个槽的固定容量
 
@@ -118,11 +51,12 @@ SandboxPluginNode::~SandboxPluginNode()
 }
 
 //==============================================================================
-bool SandboxPluginNode::isRequestedByEnvironment()
+bool SandboxPluginNode::isEnabled()
 {
-    static const bool requested =
+    static const bool requestedByEnvironment =
         juce::SystemStats::getEnvironmentVariable ("MINIMIXER_SANDBOX", {}) == "1";
-    return requested;
+
+    return requestedByEnvironment || AppSettings::getInstance().getSandboxPlugins();
 }
 
 juce::File SandboxPluginNode::findHostExecutable()
@@ -172,15 +106,18 @@ bool SandboxPluginNode::startHost (juce::String& errorMessage)
         return false;
     }
 
-    // 单块预算取块时长的 75%，留出调度余量；超时即静音旁通，不阻塞音频。
+    // 单块预算取块时长的 75%，重插件由客户端按实测耗时动态放宽；超时即静音旁通，不阻塞音频。
     const double blockMs = 1000.0 * static_cast<double> (currentBufferSize) / currentSampleRate;
 
     sandbox::ClientOptions options;
     options.hostExecutable = std::wstring (hostExecutable.getFullPathName().toWideCharPointer());
     options.pluginPath     = std::wstring (pluginFile.getFullPathName().toWideCharPointer());
+    // 外壳类插件（WaveShell 等）一个文件里包含多个类，必须把目标类名带过去，
+    // 否则宿主只能加载外壳里的第一个类，导致加载错误或失败。
+    options.pluginClassName = std::wstring (pluginDescription.name.toWideCharPointer());
     options.sampleRate     = currentSampleRate;
     options.maxBlockSize   = kSandboxMaxBlockSize;
-    options.timeoutMs      = static_cast<int> (juce::jlimit (2.0, 10.0, blockMs * 0.75));
+    options.timeoutMs      = static_cast<int> (juce::jlimit (3.0, 20.0, blockMs * 0.75));
     options.maxRestartAttempts = 3;
 
     std::wstring message;
@@ -189,11 +126,16 @@ bool SandboxPluginNode::startHost (juce::String& errorMessage)
     {
         errorMessage = juce::String (message.c_str());
         running.store (false, std::memory_order_relaxed);
+        appendSandboxLog ("沙箱启动失败 [" + pluginDescription.name + "]：" + errorMessage);
         return false;
     }
 
     running.store (true, std::memory_order_relaxed);
     crashNotified.store (false, std::memory_order_relaxed);
+    appendSandboxLog ("沙箱启动成功 [" + pluginDescription.name + "] 缓冲 "
+                          + juce::String (currentBufferSize) + " 采样 "
+                          + juce::String (currentSampleRate) + " Hz 超时 "
+                          + juce::String (options.timeoutMs) + " ms");
     return true;
 }
 
@@ -372,6 +314,9 @@ void SandboxPluginNode::notifyCrashed()
     if (crashNotified.exchange (true))
         return;
 
+    appendSandboxLog ("沙箱插件永久失败 [" + pluginDescription.name + "]："
+                          + getCrashReason());
+
     // 节点销毁与回调都在消息线程，弱引用过期即放弃通知。
     std::weak_ptr<bool> weak = aliveToken;
     SandboxPluginNode* self = this;
@@ -391,39 +336,66 @@ void SandboxPluginNode::showEditorWindow (juce::Component* /*parent*/)
     if (! running.load (std::memory_order_relaxed))
         return;
 
-    if (editorWindow != nullptr)
+    if (editorOpening.exchange (true))
+        return;
+
+    // 编辑器以宿主进程内的独立窗口显示。
+    // 跨进程 SetParent 在 Windows 上会因 DPI/权限限制失败（错误 5/87/1400），
+    // 因此不再尝试把宿主窗口嵌入主程序窗口。
+    // 宿主创建插件 UI 可能耗时数秒（UAD / iZotope 的 WebView），
+    // 走非阻塞控制请求 + 轮询，避免冻结消息线程。
+    if (! client.beginOpenEditor())
     {
-        editorWindow->setVisible (true);
-        editorWindow->toFront (true);
+        editorOpening.store (false);
+        appendSandboxLog ("打开沙箱编辑器失败（请求发送失败）[" + pluginDescription.name + "]");
         return;
     }
 
-    std::uint64_t windowHandle = 0;
-    int width = 0;
-    int height = 0;
+    pollEditorOpen (0);
+}
 
-    if (! client.openEditor (windowHandle, width, height, 5000))
-    {
-        juce::Logger::writeToLog ("SandboxPluginNode: 打开沙箱编辑器失败");
-        return;
-    }
-
+void SandboxPluginNode::pollEditorOpen (int attempt)
+{
     std::weak_ptr<bool> weak = aliveToken;
     SandboxPluginNode* self = this;
 
-    editorWindow = std::make_unique<SandboxEditorWindow> (
-        client, pluginName, width, height,
-        [weak, self]()
-        {
-            if (weak.expired())
-                return;
+    juce::Timer::callAfterDelay (50, [weak, self, attempt]()
+    {
+        if (weak.expired())
+            return;
 
-            juce::MessageManager::callAsync ([weak, self]()
+        std::uint64_t windowHandle = 0;
+        int width = 0;
+        int height = 0;
+        bool finished = false;
+        const bool opened = self->client.pollOpenEditorResult (windowHandle, width, height, finished);
+
+        if (! finished)
+        {
+            if (attempt < 600) // 最长等待 30 秒
             {
-                if (! weak.expired())
-                    self->closeEditorWindow();
-            });
-        });
+                self->pollEditorOpen (attempt + 1);
+            }
+            else
+            {
+                self->editorOpening.store (false);
+                appendSandboxLog ("打开沙箱编辑器超时 [" + self->pluginDescription.name + "]");
+            }
+            return;
+        }
+
+        self->editorOpening.store (false);
+
+        if (! opened)
+        {
+            juce::Logger::writeToLog ("SandboxPluginNode: 打开沙箱编辑器失败");
+            appendSandboxLog ("打开沙箱编辑器失败 [" + self->pluginDescription.name + "]");
+            return;
+        }
+
+        appendSandboxLog ("编辑器已打开 [" + self->pluginDescription.name + "] "
+                              + juce::String (width) + "x" + juce::String (height));
+    });
 }
 
 void SandboxPluginNode::hideEditorWindow()
@@ -433,12 +405,11 @@ void SandboxPluginNode::hideEditorWindow()
 
 void SandboxPluginNode::closeEditorWindow()
 {
-    if (editorWindow == nullptr)
+    if (! running.load (std::memory_order_relaxed))
         return;
 
-    // 先让宿主销毁编辑器（同时解除跨进程父子关系），再销毁本窗口。
+    // 让宿主销毁编辑器窗口与其视图。
     client.closeEditor (2000);
-    editorWindow.reset();
 }
 
 //==============================================================================
@@ -472,8 +443,13 @@ void SandboxPluginNode::setStateInformation (const void* data, int sizeInBytes)
 
     const auto* bytes = static_cast<const std::uint8_t*> (data);
 
-    if (! client.loadState (std::vector<std::uint8_t> (bytes, bytes + sizeInBytes)))
+    const bool restored = client.loadState (std::vector<std::uint8_t> (bytes, bytes + sizeInBytes));
+    if (! restored)
         juce::Logger::writeToLog ("SandboxPluginNode: 恢复插件状态失败");
+
+    appendSandboxLog ("恢复插件状态 [" + pluginDescription.name + "] "
+                          + juce::String (sizeInBytes) + " 字节 "
+                          + (restored ? "成功" : "失败"));
 }
 
 //==============================================================================

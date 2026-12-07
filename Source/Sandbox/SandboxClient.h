@@ -28,6 +28,7 @@ struct ClientOptions
 {
     std::wstring hostExecutable;      // MiniMixerSandboxHost.exe 全路径
     std::wstring pluginPath;          // VST3 文件路径
+    std::wstring pluginClassName;     // 外壳插件中要加载的类名（可为空）
     double sampleRate = 48000.0;
     int maxBlockSize = 512;
     int timeoutMs = 8;                // 单块往返预算，超时即旁通
@@ -88,6 +89,9 @@ public:
     // 同时带回插件自报的编辑器尺寸，供宿主窗口决定初始大小。
     bool openEditor (std::uint64_t& windowHandle, int& width, int& height,
                      int timeoutMs = 3000);
+    /** 非阻塞打开编辑器：发送请求后由调用方轮询结果，避免冻结消息线程。 */
+    bool beginOpenEditor();
+    bool pollOpenEditorResult (std::uint64_t& windowHandle, int& width, int& height, bool& finished);
     bool closeEditor (int timeoutMs = 3000);
 
     // 把宿主进程里的编辑器窗口 SetParent 到 parentWindow 下（跨进程子窗口），
@@ -95,6 +99,9 @@ public:
     bool embedEditor (std::uint64_t parentWindow, int width, int height, int timeoutMs = 3000);
     // 还原为宿主内的独立顶层窗口（尺寸回到插件报告的大小）。
     bool detachEditor (int timeoutMs = 3000);
+
+    /** 插件上报的处理延迟（采样）；宿主未就绪时返回 0。 */
+    int pluginLatencySamples() const;
 
     // 测试注入：强杀宿主，模拟插件崩溃。
     bool terminateHost() const;
@@ -134,6 +141,7 @@ private:
 
     std::uint32_t sequenceCounter = 0;
     std::uint32_t controlSequence = 0;
+    std::uint32_t openEditorSequence = 0; // 非阻塞编辑器请求的序号
     std::mutex controlMutex; // 控制请求串行化（可能被多个非实时线程调用）
     std::atomic<bool> bypassFlag { true };
     std::atomic<bool> restartRequested { false };

@@ -471,8 +471,17 @@ private:
     /** 刷新某条轨所有插件槽的侧链支持状态与来源显示。 */
     void refreshPluginSidechainStates (MixerTrack& track);
 
-    /** 计算并刷新底部显示的总延迟（插件上报 + 桥接缓冲）。 */
+    /** 计算并刷新底部显示的总延迟（输入缓冲 + 效果链 + 输出缓冲）。 */
     void updateLatencyDisplay();
+
+    /** 所有最终能到达输出的轨道中，最长一条端到端激活效果链的插件延迟（采样）。
+        递归串联 outputTrackIndex 指向的下游轨；旁路或崩溃的插件不计入。
+        用于"输入→效果链→输出"真实往返延迟显示。 */
+    int getMaxActivePluginChainLatency() const;
+
+    /** 递归计算单条轨的端到端效果链延迟：自身链 + 下游目标轨（outputTrackIndex）。
+        visited 用于防止路由环路；静音轨返回 0。 */
+    int computeEndToEndChainLatency (const MixerTrack& track, std::set<int>& visited) const;
 
     //==============================================================================
     // 蓝牙 loopback 生命周期管理

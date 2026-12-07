@@ -3,6 +3,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -18,6 +19,10 @@ namespace
 constexpr int kClientSpinIterations = 40000; // 快速路径自旋预算，约 100~250 µs
 constexpr std::size_t kMaxLatencySamples = 262144;
 constexpr int kHealthyBlocksBeforeReset = 200;
+
+/** 宿主启动并完成插件初始化的等待上限。
+    部分采样器类插件加载音色库耗时较长，这里放宽到 30 秒。 */
+constexpr int kHostReadyTimeoutMs = 30000;
 
 LONGLONG queryFrequency()
 {
@@ -42,6 +47,20 @@ std::wstring formatError (const wchar_t* prefix, DWORD code)
     wchar_t buffer[256] {};
     std::swprintf (buffer, 256, L"%ls（错误码 %lu）", prefix, static_cast<unsigned long> (code));
     return buffer;
+}
+
+std::wstring utf8ToWide (const std::string& text)
+{
+    if (text.empty())
+        return {};
+    const auto size = MultiByteToWideChar (CP_UTF8, 0, text.data(),
+                                           static_cast<int> (text.size()), nullptr, 0);
+    if (size <= 0)
+        return {};
+    std::wstring result (static_cast<std::size_t> (size), L'\0');
+    MultiByteToWideChar (CP_UTF8, 0, text.data(), static_cast<int> (text.size()),
+                         result.data(), size);
+    return result;
 }
 
 } // namespace
@@ -89,6 +108,7 @@ bool SandboxClient::start (const ClientOptions& clientOptions, std::wstring& err
     restartCount.store (0);
     sequenceCounter = 0;
     controlSequence = 0;
+    openEditorSequence = 0;
     restartAttempts.store (0);
     healthyBlocks.store (0);
     restartRequested.store (false);
@@ -103,7 +123,7 @@ bool SandboxClient::start (const ClientOptions& clientOptions, std::wstring& err
     }
 
     HANDLE processHandle = nullptr;
-    if (! launchHost (processHandle, error) || ! waitForHostReady (processHandle, 3000, error))
+    if (! launchHost (processHandle, error) || ! waitForHostReady (processHandle, kHostReadyTimeoutMs, error))
     {
         stop();
         return false;
@@ -116,8 +136,14 @@ bool SandboxClient::start (const ClientOptions& clientOptions, std::wstring& err
 
 bool SandboxClient::createSharedMemory (std::wstring& error)
 {
+    // GetTickCount64 精度约 15.6ms，批量加载多个插件时可能取到相同值；
+    // 映射名必须唯一，否则多个沙箱实例会共用一个共享内存，命令互相串台
+    // （表现为点一个插件的编辑器却打开多个）。
+    static std::atomic<std::uint64_t> instanceCounter { 0 };
+    const auto instance = instanceCounter.fetch_add (1, std::memory_order_relaxed);
+
     mappingName = L"Local\\MiniMixerSandbox-" + std::to_wstring (GetCurrentProcessId()) + L"-"
-        + std::to_wstring (GetTickCount64());
+        + std::to_wstring (GetTickCount64()) + L"-" + std::to_wstring (instance);
 
     mapHandle = CreateFileMappingW (INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                     static_cast<DWORD> (kSharedRegionSize), mappingName.c_str());
@@ -183,6 +209,8 @@ bool SandboxClient::launchHost (HANDLE& processHandle, std::wstring& error)
     std::wstring command = L"\"" + options.hostExecutable + L"\" --map \"" + mappingName
         + L"\" --plugin \"" + options.pluginPath + L"\" --parent-pid "
         + std::to_wstring (GetCurrentProcessId());
+    if (! options.pluginClassName.empty())
+        command += L" --class-name \"" + options.pluginClassName + L"\"";
     if (options.hostDelayMs > 0)
         command += L" --delay-ms " + std::to_wstring (options.hostDelayMs);
 
@@ -230,7 +258,19 @@ bool SandboxClient::waitForHostReady (HANDLE processHandle, int timeoutMs, std::
             return true;
         if ((flags & kStateHostFailed) != 0)
         {
-            error = L"宿主报告插件初始化失败";
+            const auto length = header->errorLength.load (std::memory_order_acquire);
+            const auto clamped = static_cast<std::size_t> (length) < kMaxErrorBytes
+                ? static_cast<std::size_t> (length) : static_cast<std::size_t> (kMaxErrorBytes);
+
+            if (clamped > 0)
+            {
+                const std::string text (header->errorText, clamped);
+                error = L"宿主报告插件初始化失败：" + utf8ToWide (text);
+            }
+            else
+            {
+                error = L"宿主报告插件初始化失败";
+            }
             return false;
         }
         if (processHandle != nullptr && WaitForSingleObject (processHandle, 0) == WAIT_OBJECT_0)
@@ -291,7 +331,7 @@ void SandboxClient::restartLoop()
             HANDLE processHandle = nullptr;
             std::wstring error;
             if (launchHost (processHandle, error)
-                && waitForHostReady (processHandle, 3000, error))
+                && waitForHostReady (processHandle, kHostReadyTimeoutMs, error))
             {
                 restartCount.fetch_add (1, std::memory_order_relaxed);
                 bypassFlag.store (false, std::memory_order_release);
@@ -390,7 +430,23 @@ bool SandboxClient::process (const float* const* input, float* const* output, in
 
     if (! answered)
     {
-        const double deadline = startUs + static_cast<double> (options.timeoutMs) * 1000.0;
+        // 处理较重的插件（iZotope 等）单块耗时会明显超过缓冲时长。
+        // 按上次实测耗时动态放宽等待预算（上限 50 ms），避免持续输出静音。
+        const auto lastProcessUs = static_cast<double> (header->lastProcessUs.load (std::memory_order_relaxed));
+        double budgetUs = static_cast<double> (options.timeoutMs) * 1000.0;
+
+        if (lastProcessUs > 0.0)
+        {
+            const double adaptiveBudgetUs = lastProcessUs * 2.0;
+            if (adaptiveBudgetUs > budgetUs)
+                budgetUs = adaptiveBudgetUs;
+        }
+
+        constexpr double kMaxBudgetUs = 50000.0;
+        if (budgetUs > kMaxBudgetUs)
+            budgetUs = kMaxBudgetUs;
+
+        const double deadline = startUs + budgetUs;
         while (steadyMicroseconds() < deadline)
         {
             if (header->responseSeq.load (std::memory_order_acquire) == sequence)
@@ -669,6 +725,59 @@ bool SandboxClient::openEditor (std::uint64_t& windowHandle, int& width, int& he
     return result != 0;
 }
 
+bool SandboxClient::beginOpenEditor()
+{
+    std::lock_guard<std::mutex> lock (controlMutex);
+
+    if (header == nullptr || controlEvent == nullptr)
+        return false;
+
+    ControlBlock& control = header->control;
+    control.payloadSize.store (0, std::memory_order_relaxed);
+    control.viewWidth.store (0, std::memory_order_relaxed);
+    control.viewHeight.store (0, std::memory_order_relaxed);
+    control.paramId.store (0, std::memory_order_relaxed);
+    control.paramValue.store (0.0f, std::memory_order_relaxed);
+    control.result.store (0, std::memory_order_relaxed);
+    control.status.store (static_cast<std::uint32_t> (ControlStatus::failed),
+                          std::memory_order_relaxed);
+    control.command.store (static_cast<std::uint32_t> (ControlCommand::openEditor),
+                           std::memory_order_relaxed);
+
+    openEditorSequence = ++controlSequence;
+    control.requestSeq.store (openEditorSequence, std::memory_order_release);
+    SetEvent (controlEvent);
+    return true;
+}
+
+bool SandboxClient::pollOpenEditorResult (std::uint64_t& windowHandle, int& width,
+                                          int& height, bool& finished)
+{
+    std::lock_guard<std::mutex> lock (controlMutex);
+
+    windowHandle = 0;
+    width = 0;
+    height = 0;
+    finished = true;
+
+    if (header == nullptr || openEditorSequence == 0)
+        return false;
+
+    ControlBlock& control = header->control;
+    if (control.responseSeq.load (std::memory_order_acquire) != openEditorSequence)
+    {
+        finished = false;
+        return false;
+    }
+
+    openEditorSequence = 0;
+    windowHandle = control.result.load (std::memory_order_relaxed);
+    width = static_cast<int> (control.viewWidth.load (std::memory_order_relaxed));
+    height = static_cast<int> (control.viewHeight.load (std::memory_order_relaxed));
+    return control.status.load (std::memory_order_relaxed)
+           == static_cast<std::uint32_t> (ControlStatus::ok);
+}
+
 bool SandboxClient::closeEditor (int timeoutMs)
 {
     std::uint32_t status = 0;
@@ -730,6 +839,13 @@ std::uint32_t SandboxClient::hostGeneration() const
 std::int64_t SandboxClient::lastHostProcessUs() const
 {
     return header != nullptr ? header->lastProcessUs.load (std::memory_order_relaxed) : 0;
+}
+
+int SandboxClient::pluginLatencySamples() const
+{
+    return header != nullptr
+        ? static_cast<int> (header->pluginLatencySamples.load (std::memory_order_relaxed))
+        : 0;
 }
 
 bool SandboxClient::terminateHost() const

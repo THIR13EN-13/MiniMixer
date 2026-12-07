@@ -8,8 +8,8 @@
     插件崩溃 / 卡死只会让宿主退出，主程序音频线程按超时静音旁通，
     并由后台线程自动重启宿主。
 
-    通过环境变量 MINIMIXER_SANDBOX=1 启用（宿主路径可用
-    MINIMIXER_SANDBOX_HOST 覆盖）。
+    通过设置页的「沙箱加载插件」开关启用，或用环境变量
+    MINIMIXER_SANDBOX=1 强制启用（宿主路径可用 MINIMIXER_SANDBOX_HOST 覆盖）。
 
   ==============================================================================
 */
@@ -42,8 +42,8 @@ public:
     ~SandboxPluginNode() override;
 
     //==============================================================================
-    /** 环境变量是否要求使用沙箱加载插件。 */
-    static bool isRequestedByEnvironment();
+    /** 是否以沙箱方式加载插件：设置页开关或环境变量 MINIMIXER_SANDBOX=1。 */
+    static bool isEnabled();
 
     /** 沙箱宿主可执行文件：优先环境变量，其次主程序同目录。 */
     static juce::File findHostExecutable();
@@ -58,7 +58,7 @@ public:
     bool isInProcess() const override        { return false; }
     bool hasSidechainBus() const override    { return false; }
 
-    int getReportedLatencySamples() const override { return 0; }
+    int getReportedLatencySamples() const override { return client.pluginLatencySamples(); }
     int getBridgeLatencySamples() const override   { return 0; }
 
     void shutdown() override;
@@ -111,7 +111,9 @@ private:
     sandbox::SandboxClient client;
     juce::String lastError;
 
-    std::unique_ptr<juce::DocumentWindow> editorWindow;
+    /** 非阻塞打开编辑器：定时轮询宿主结果，避免冻结消息线程。 */
+    void pollEditorOpen (int attempt);
+    std::atomic<bool> editorOpening { false };
 
     /** 用于判断节点是否还活着（窗口关闭回调可能晚于节点销毁）。 */
     std::shared_ptr<bool> aliveToken;

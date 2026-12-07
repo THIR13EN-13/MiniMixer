@@ -23,6 +23,15 @@ namespace minimixer
 {
 
 //==============================================================================
+/** 沙箱诊断日志：写入主程序同目录，便于排查插件在沙箱中的加载/崩溃问题。 */
+void appendSandboxLog (const juce::String& text)
+{
+    const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                          .getParentDirectory().getChildFile ("MiniMixerSandbox.log");
+    file.appendText (juce::Time::getCurrentTime().toString (true, true) + "  " + text + "\n");
+}
+
+//==============================================================================
 /** 单个插件槽位的异步加载结果（后台线程 → 消息线程）。 */
 struct PluginLoadOutcome
 {
@@ -373,7 +382,7 @@ MainComponent::MainComponent()
     latencyLabel.setFont (juce::Font (juce::FontOptions (13.0f)));
     latencyLabel.setColour (juce::Label::textColourId, MixerLookAndFeel::getMutedTextColour());
     latencyLabel.setJustificationType (juce::Justification::centredRight);
-    latencyLabel.setTooltip (TRANS ("采样率 | 缓冲区大小 | 设备输出延迟 | 插件总延迟 | 设备+插件总延迟"));
+    latencyLabel.setTooltip (TRANS ("采样率 | 缓冲区大小 | 设备往返(输入+输出) | 最长激活效果链 | 总延迟=输入+链路+输出"));
     addAndMakeVisible (latencyLabel);
 
     // 预设栏：只保留逻辑（文件对话框/状态），界面入口合并进 ☰ 菜单
@@ -1872,6 +1881,72 @@ void MainComponent::timerCallback()
 }
 
 //==============================================================================
+int MainComponent::computeEndToEndChainLatency (const MixerTrack& track,
+                                                 std::set<int>& visited) const
+{
+    // 环路防护：路由可能成环，已访问过的轨不再重复计入。
+    if (visited.find (track.index) != visited.end())
+        return 0;
+
+    visited.insert (track.index);
+
+    // 静音轨信号到不了输出，整条路径不计入。
+    if (track.muted)
+        return 0;
+
+    int chain = 0;
+
+    // 自身效果链：旁路在图里是直通、崩溃插件不处理音频，都不加延迟。
+    for (int slot = 0; slot < maxNumPluginSlots; ++slot)
+    {
+        const auto& slotNode = track.pluginSlotNodes[static_cast<size_t> (slot)];
+
+        if (slotNode == nullptr
+            || track.slotStates[static_cast<size_t> (slot)].bypassed)
+            continue;
+
+        if (auto* plugin = dynamic_cast<PluginNode*> (slotNode->getProcessor()))
+        {
+            if (plugin->hasCrashed())
+                continue;
+
+            chain += plugin->getReportedLatencySamples()
+                     + plugin->getBridgeLatencySamples();
+        }
+    }
+
+    // 串联下游：输出到其它轨（如主 BUS）时，信号还会经过目标轨的效果链。
+    if (track.outputTrackIndex >= 0)
+    {
+        if (auto* dest = getTrack (track.outputTrackIndex))
+            chain += computeEndToEndChainLatency (*dest, visited);
+    }
+
+    return chain;
+}
+
+int MainComponent::getMaxActivePluginChainLatency() const
+{
+    int maxChain = 0;
+
+    for (const auto& track : tracks)
+    {
+        if (track == nullptr)
+            continue;
+
+        // 无输出（outputDeviceTarget == 4）的轨信号到不了任何设备，不计入。
+        // ASIOVADPRO（5）等其它输出目标仍有可闻信号，其效果链延迟照常统计。
+        if (track->outputDeviceTarget == 4)
+            continue;
+
+        std::set<int> visited;
+        maxChain = juce::jmax (maxChain, computeEndToEndChainLatency (*track, visited));
+    }
+
+    return maxChain;
+}
+
+//==============================================================================
 void MainComponent::updateLatencyDisplay()
 {
     auto* device = audioDeviceManager.getCurrentAudioDevice();
@@ -1880,27 +1955,15 @@ void MainComponent::updateLatencyDisplay()
     if (sampleRate <= 0.0)
         sampleRate = 44100.0;
 
-    int pluginSamples = 0;
+    // 真实往返 = 输入缓冲 + 最长激活效果链 + 输出缓冲
+    const int inputSamples  = device != nullptr ? device->getInputLatencyInSamples()  : 0;
+    const int outputSamples = device != nullptr ? device->getOutputLatencyInSamples() : 0;
+    const int chainSamples  = getMaxActivePluginChainLatency();
+    const int totalSamples  = inputSamples + chainSamples + outputSamples;
 
-    auto accumulateTrackLatency = [&pluginSamples] (const MixerTrack& track)
-    {
-        for (auto& node : track.pluginSlotNodes)
-        {
-            if (node == nullptr)
-                continue;
-
-            if (auto* bridge = dynamic_cast<PluginNode*> (node->getProcessor()))
-                pluginSamples += bridge->getReportedLatencySamples() + bridge->getBridgeLatencySamples();
-        }
-    };
-
-    for (auto& track : tracks)
-        accumulateTrackLatency (*track);
-
-    const auto pluginMs = static_cast<double> (pluginSamples) * 1000.0 / sampleRate;
-    const auto deviceSamples = device != nullptr ? device->getOutputLatencyInSamples() : 0;
-    const auto deviceMs = static_cast<double> (deviceSamples) * 1000.0 / sampleRate;
-    const auto totalMs = deviceMs + pluginMs;
+    const auto deviceMs = static_cast<double> (inputSamples + outputSamples) * 1000.0 / sampleRate;
+    const auto chainMs  = static_cast<double> (chainSamples) * 1000.0 / sampleRate;
+    const auto totalMs  = static_cast<double> (totalSamples) * 1000.0 / sampleRate;
 
     const auto sampleRateText = device != nullptr
                                     ? juce::String (sampleRate / 1000.0, 1) + "kHz"
@@ -1911,7 +1974,7 @@ void MainComponent::updateLatencyDisplay()
 
     latencyLabel.setText (sampleRateText + " | " + bufferSizeText
                               + " | " + TRANS ("设备") + " " + juce::String (deviceMs, 1) + "ms"
-                              + " | " + TRANS ("插件") + " " + juce::String (pluginMs, 1) + "ms"
+                              + " | " + TRANS ("链路") + " " + juce::String (chainMs, 1) + "ms"
                               + " | " + TRANS ("合计") + " " + juce::String (totalMs, 1) + "ms",
                           juce::dontSendNotification);
 }
@@ -2603,6 +2666,10 @@ void MainComponent::togglePluginMonitor()
             snapshot.deviceLatencySamples = device != nullptr
                                                 ? device->getOutputLatencyInSamples()
                                                 : 0;
+            snapshot.inputLatencySamples = device != nullptr
+                                               ? device->getInputLatencyInSamples()
+                                               : 0;
+            snapshot.maxActiveChainLatencySamples = getMaxActivePluginChainLatency();
 
             auto appendTrack = [&snapshot] (const MixerTrack& track)
             {
@@ -7228,7 +7295,7 @@ bool MainComponent::startSlotLoad (int trackIndex, int slotIndex,
             outcome->error = TRANS ("仅支持加载与当前程序架构一致的 VST3 插件");
         }
 #if JUCE_WINDOWS
-        else if (SandboxPluginNode::isRequestedByEnvironment())
+        else if (SandboxPluginNode::isEnabled())
         {
             // 沙箱原型：插件跑在独立宿主进程里，崩溃不会影响主程序。
             auto sandbox = std::make_unique<SandboxPluginNode> (description);
@@ -7427,6 +7494,9 @@ void MainComponent::processSlotLoadResults()
 
                 statusLabel.setText (TRANS ("加载桥接插件失败：") + outcome->error,
                                      juce::dontSendNotification);
+                appendSandboxLog ("加载失败 track " + juce::String (trackIndex + 1)
+                                      + " slot " + juce::String (slotIndex + 1)
+                                      + "：" + outcome->error);
                 continue;
             }
 
@@ -7671,6 +7741,8 @@ void MainComponent::pluginNodeCrashed (PluginNode* node)
 
             if (reason.isNotEmpty())
                 statusText += " (" + reason + ")";
+
+            appendSandboxLog (statusText);
 
             statusLabel.setText (statusText, juce::dontSendNotification);
             return;

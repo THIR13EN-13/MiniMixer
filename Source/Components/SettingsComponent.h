@@ -165,6 +165,7 @@ private:
     juce::ToggleButton startMinimizedToggle;
     juce::ToggleButton minimizeToTrayToggle;
     juce::ToggleButton suspendPluginsOnBypassToggle;
+    juce::ToggleButton sandboxPluginsToggle;
     juce::ToggleButton hideTrackRoutingToggle;
     juce::ToggleButton hideRackScrollbarsToggle;
 

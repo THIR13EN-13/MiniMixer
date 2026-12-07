@@ -268,7 +268,7 @@ private:
 PluginMonitorContent::PluginMonitorContent()
 {
     setOpaque (true);
-    setTooltip (TRANS ("CPU 为插件音频处理耗时占音频块时长的百分比"));
+    setTooltip (TRANS ("CPU：插件处理耗时占音频块时长的百分比；总延迟 = 输入缓冲 + 最长激活效果链 + 输出缓冲"));
 
     closeButton = std::make_unique<CloseButton>();
     closeButton->onClick = [this]
@@ -322,15 +322,13 @@ void PluginMonitorContent::timerCallback()
     entries = std::move (snapshot.entries);
     sampleRate = snapshot.sampleRate;
     deviceLatencySamples = snapshot.deviceLatencySamples;
+    inputLatencySamples = snapshot.inputLatencySamples;
+    activeChainLatencySamples = snapshot.maxActiveChainLatencySamples;
 
     totalCpuPercent = 0.0;
-    totalPluginLatencySamples = 0;
 
     for (const auto& entry : entries)
-    {
         totalCpuPercent += entry.cpuPercent;
-        totalPluginLatencySamples += entry.latencySamples;
-    }
 
     syncRows();
     repaint();
@@ -429,11 +427,14 @@ void PluginMonitorContent::paint (juce::Graphics& g)
     g.setColour (MixerLookAndFeel::getTextColour());
     g.drawText (TRANS ("CPU 合计") + " " + juce::String (totalCpuPercent, 1) + "%",
                 firstLine, juce::Justification::centredRight, false);
-    g.drawText (TRANS ("设备延迟") + " " + samplesToMilliseconds (deviceLatencySamples, sampleRate)
-                    + "    " + TRANS ("插件延迟") + " "
-                    + samplesToMilliseconds (totalPluginLatencySamples, sampleRate)
+    g.drawText (TRANS ("输入") + " " + samplesToMilliseconds (inputLatencySamples, sampleRate)
+                    + "    " + TRANS ("输出") + " "
+                    + samplesToMilliseconds (deviceLatencySamples, sampleRate)
+                    + "    " + TRANS ("链路(最大)") + " "
+                    + samplesToMilliseconds (activeChainLatencySamples, sampleRate)
                     + "    " + TRANS ("总延迟") + " "
-                    + samplesToMilliseconds (deviceLatencySamples + totalPluginLatencySamples, sampleRate),
+                    + samplesToMilliseconds (inputLatencySamples + deviceLatencySamples
+                                                 + activeChainLatencySamples, sampleRate),
                 secondLine, juce::Justification::centredRight, false);
 
     g.setColour (MixerLookAndFeel::getBorderColour());

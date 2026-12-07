@@ -159,6 +159,13 @@ SettingsComponent::SettingsComponent (juce::AudioDeviceManager& manager,
     suspendPluginsOnBypassToggle.setTooltip (
         TRANS ("开启后，被旁路的进程内插件会保存状态并销毁实例；取消旁路时重新创建实例并恢复状态。重新加载可能需要一定时间。默认关闭。"));
 
+    setupToggleButton (sandboxPluginsToggle,
+                       TRANS ("在独立进程中加载插件（沙箱）"));
+    sandboxPluginsToggle.setTooltip (
+        TRANS ("开启后，之后加载的 VST3 插件会运行在独立的宿主进程（MiniMixerSandboxHost.exe）中，"
+               "单个插件崩溃或卡死不会影响主程序。需要在主程序同目录存在该宿主程序；"
+               "已加载的插件需重新加载后才会切换；沙箱暂不支持侧链、MIDI 与参数自动化。默认关闭。"));
+
     setupToggleButton (hideTrackRoutingToggle,
                        TRANS ("隐藏轨道顶部的输入/输出选择"));
     hideTrackRoutingToggle.setTooltip (
@@ -240,6 +247,7 @@ SettingsComponent::SettingsComponent (juce::AudioDeviceManager& manager,
     preferencesPage.addAndMakeVisible (startMinimizedToggle);
     preferencesPage.addAndMakeVisible (minimizeToTrayToggle);
     preferencesPage.addAndMakeVisible (suspendPluginsOnBypassToggle);
+    preferencesPage.addAndMakeVisible (sandboxPluginsToggle);
     preferencesPage.addAndMakeVisible (hideTrackRoutingToggle);
     preferencesPage.addAndMakeVisible (hideRackScrollbarsToggle);
 
@@ -276,6 +284,7 @@ SettingsComponent::SettingsComponent (juce::AudioDeviceManager& manager,
     startMinimizedToggle.setToggleState    (settings.getStartMinimized(),    juce::dontSendNotification);
     minimizeToTrayToggle.setToggleState    (settings.getMinimizeToTray(),    juce::dontSendNotification);
     suspendPluginsOnBypassToggle.setToggleState (settings.getSuspendPluginsOnBypass(), juce::dontSendNotification);
+    sandboxPluginsToggle.setToggleState (settings.getSandboxPlugins(), juce::dontSendNotification);
     hideTrackRoutingToggle.setToggleState (settings.getHideTrackRouting(), juce::dontSendNotification);
     hideRackScrollbarsToggle.setToggleState (settings.getHideRackScrollbars(), juce::dontSendNotification);
     controlAdjustmentPrecisionSlider.setValue (settings.getControlAdjustmentPrecision(),
@@ -526,8 +535,8 @@ void SettingsComponent::layoutPreferencesPage()
     layoutThemeRow (themeBrightnessLabel, themeBrightnessSlider);
 
     for (auto* toggle : { &launchOnStartupToggle, &startMinimizedToggle, &minimizeToTrayToggle,
-                          &suspendPluginsOnBypassToggle, &hideTrackRoutingToggle,
-                          &hideRackScrollbarsToggle })
+                          &suspendPluginsOnBypassToggle, &sandboxPluginsToggle,
+                          &hideTrackRoutingToggle, &hideRackScrollbarsToggle })
     {
         toggle->setBounds (bounds.removeFromTop (rowHeight));
         bounds.removeFromTop (gap);
@@ -733,6 +742,10 @@ void SettingsComponent::buttonClicked (juce::Button* button)
         settings.setSuspendPluginsOnBypass (suspendPluginsOnBypassToggle.getToggleState());
         // 立即应用到当前已旁路的进程内插件。
         notifyPreferencesChanged();
+    }
+    else if (button == &sandboxPluginsToggle)
+    {
+        settings.setSandboxPlugins (sandboxPluginsToggle.getToggleState());
     }
     else if (button == &hideTrackRoutingToggle)
     {

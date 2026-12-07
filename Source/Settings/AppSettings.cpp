@@ -36,6 +36,7 @@ AppSettings::AppSettings()
         minimizeToTray     = user->getBoolValue   ("minimizeToTray",     true);
         autoLoadPreset     = user->getBoolValue   ("autoLoadPreset",     false);
         suspendPluginsOnBypass = user->getBoolValue ("suspendPluginsOnBypass", false);
+        sandboxPlugins     = user->getBoolValue   ("sandboxPlugins",      false);
         hideTrackRouting   = user->getBoolValue   ("hideTrackRouting",    false);
         hideRackScrollbars = user->getBoolValue   ("hideRackScrollbars",  false);
         const auto precisionVersion = user->getIntValue ("controlAdjustmentPrecisionVersion", 1);
@@ -183,6 +184,20 @@ void AppSettings::setSuspendPluginsOnBypass (bool shouldSuspend)
 
     if (auto* user = props->getUserSettings())
         user->setValue ("suspendPluginsOnBypass", suspendPluginsOnBypass);
+
+    save();
+}
+
+//==============================================================================
+void AppSettings::setSandboxPlugins (bool shouldUseSandbox)
+{
+    if (sandboxPlugins == shouldUseSandbox)
+        return;
+
+    sandboxPlugins = shouldUseSandbox;
+
+    if (auto* user = props->getUserSettings())
+        user->setValue ("sandboxPlugins", sandboxPlugins);
 
     save();
 }

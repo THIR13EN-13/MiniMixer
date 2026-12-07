@@ -50,6 +50,11 @@ public:
     bool getSuspendPluginsOnBypass() const noexcept   { return suspendPluginsOnBypass; }
     void setSuspendPluginsOnBypass (bool shouldSuspend);
 
+    /** 是否在独立宿主进程中加载 VST3 插件（沙箱）。默认 false。
+        修改后仅对之后加载的插件生效，已加载的插件不受影响。 */
+    bool getSandboxPlugins() const noexcept           { return sandboxPlugins; }
+    void setSandboxPlugins (bool shouldUseSandbox);
+
     /** 是否隐藏轨道顶部的输入/输出选择。默认 false。 */
     bool getHideTrackRouting() const noexcept         { return hideTrackRouting; }
     void setHideTrackRouting (bool shouldHide);
@@ -219,6 +224,7 @@ private:
     bool minimizeToTray = true;
     bool autoLoadPreset = false;
     bool suspendPluginsOnBypass = false;
+    bool sandboxPlugins = false;
     bool hideTrackRouting = false;
     bool hideRackScrollbars = false;
     int controlAdjustmentPrecision = 2;

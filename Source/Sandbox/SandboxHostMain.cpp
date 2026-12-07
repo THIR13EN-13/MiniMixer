@@ -12,6 +12,7 @@
 // 启动参数：
 //   --map <name>        共享内存映射名（客户端创建）
 //   --plugin <path>     VST3 文件路径
+//   --class-name <name> 外壳插件（WaveShell 等）中要加载的类名
 //   --parent-pid <pid>  客户端 PID；父进程消失后自行退出
 //   --delay-ms <n>      故障注入：每块额外睡眠 n 毫秒
 // ==============================================================================
@@ -26,6 +27,7 @@
 #include <windows.h>
 #include <avrt.h>
 #include <immintrin.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <timeapi.h>
 
@@ -33,7 +35,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -58,6 +62,7 @@ using minimixer::sandbox::ControlCommand;
 using minimixer::sandbox::ControlStatus;
 using minimixer::sandbox::kChannelCount;
 using minimixer::sandbox::kMagic;
+using minimixer::sandbox::kMaxErrorBytes;
 using minimixer::sandbox::kMaxStateBytes;
 using minimixer::sandbox::kMaxBlockSize;
 using minimixer::sandbox::kProtocolVersion;
@@ -76,6 +81,7 @@ struct HostOptions
 {
     std::wstring mapName;
     std::wstring pluginPath;
+    std::wstring className;   // 外壳插件中要加载的类名（可为空）
     std::uint32_t parentPid = 0;
     int delayMs = 0;
 };
@@ -86,6 +92,61 @@ void reportError (const wchar_t* text)
     OutputDebugStringW (L"\n");
     std::fwprintf (stderr, L"[SandboxHost] %ls\n", text);
     std::fflush (stderr);
+}
+
+/** 把失败原因写入共享内存，客户端据此显示具体错误而不是笼统的超时。 */
+void publishError (SharedHeader* header, const std::wstring& text){
+    if (header == nullptr)
+        return;
+
+    const int size = WideCharToMultiByte (CP_UTF8, 0, text.data(),
+                                          static_cast<int> (text.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    std::size_t written = 0;
+
+    if (size > 0)
+    {
+        const auto byteCount = static_cast<std::size_t> (size);
+        const auto limitBytes = static_cast<std::size_t> (kMaxErrorBytes);
+        written = byteCount < limitBytes ? byteCount : limitBytes;
+        WideCharToMultiByte (CP_UTF8, 0, text.data(), static_cast<int> (text.size()),
+                             header->errorText, static_cast<int> (written), nullptr, nullptr);
+    }
+
+    header->errorLength.store (static_cast<std::uint32_t> (written), std::memory_order_release);
+}
+
+/** 追加诊断日志到宿主同目录的 MiniMixerSandbox.log（UTF-8）。 */
+void appendHostLog (const std::wstring& text)
+{
+    wchar_t modulePath[MAX_PATH] {};
+    if (GetModuleFileNameW (nullptr, modulePath, MAX_PATH) == 0)
+        return;
+
+    std::error_code pathError;
+    auto logPath = std::filesystem::path (modulePath).parent_path() / L"MiniMixerSandbox.log";
+
+    HANDLE file = CreateFileW (logPath.c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+
+    const int size = WideCharToMultiByte (CP_UTF8, 0, text.data(),
+                                          static_cast<int> (text.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    if (size > 0)
+    {
+        std::string utf8 (static_cast<std::size_t> (size), '\0');
+        WideCharToMultiByte (CP_UTF8, 0, text.data(), static_cast<int> (text.size()),
+                             utf8.data(), size, nullptr, nullptr);
+        utf8 += "\r\n";
+        DWORD written = 0;
+        WriteFile (file, utf8.data(), static_cast<DWORD> (utf8.size()), &written, nullptr);
+    }
+
+    CloseHandle (file);
+    (void) pathError;
 }
 
 bool parseOptions (int argc, wchar_t** argv, HostOptions& options)
@@ -106,6 +167,8 @@ bool parseOptions (int argc, wchar_t** argv, HostOptions& options)
             options.mapName = value;
         else if (argument == L"--plugin" && next (value))
             options.pluginPath = value;
+        else if (argument == L"--class-name" && next (value))
+            options.className = value;
         else if (argument == L"--parent-pid" && next (value))
             options.parentPid = static_cast<std::uint32_t> (std::wcstoul (value, nullptr, 10));
         else if (argument == L"--delay-ms" && next (value))
@@ -138,8 +201,10 @@ double ticksToUs (LONGLONG ticks, LONGLONG frequency)
     return static_cast<double> (ticks) * 1000000.0 / static_cast<double> (frequency);
 }
 
-// 复用原生 VST3 扫描器，按文件路径找到对应的插件类描述。
-bool resolvePlugin (const std::wstring& path, PluginDescription& description, std::wstring& error)
+// 复用原生 VST3 扫描器，按文件路径找到对应的插件类描述；
+// 外壳插件（WaveShell 等）里同一文件包含多个类，必须再按类名精确选择。
+bool resolvePlugin (const std::wstring& path, const std::wstring& className,
+                    PluginDescription& description, std::wstring& error)
 {
     namespace fs = std::filesystem;
     std::error_code filesystemError;
@@ -150,23 +215,67 @@ bool resolvePlugin (const std::wstring& path, PluginDescription& description, st
         return false;
     }
 
-    const fs::path directory = fs::is_directory (module, filesystemError)
-        ? module : module.parent_path();
-    const auto candidates = minimixer::nativevst3::scanPlugins ({ directory.wstring() });
+    // 只解析目标插件本身：普通文件直接扫描该文件，bundle 目录扫描其内部，
+    // 不再扫描父目录（避免把整个 VST3 目录里的插件全部加载进宿主）。
+    const auto candidates = minimixer::nativevst3::scanPlugins ({ module.wstring() });
     if (candidates.empty())
     {
-        error = L"扫描插件目录未找到任何 VST3：" + directory.wstring();
+        error = L"未在插件中找到可加载的音频模块：" + path;
         return false;
     }
 
+    const auto normaliseName = [] (std::wstring text)
+    {
+        const auto first = text.find_first_not_of (L" \t\r\n");
+        if (first == std::wstring::npos)
+            return std::wstring();
+        const auto last = text.find_last_not_of (L" \t\r\n");
+        text = text.substr (first, last - first + 1);
+
+        std::transform (text.begin(), text.end(), text.begin(), [] (wchar_t value)
+        {
+            return static_cast<wchar_t> (std::towlower (value));
+        });
+        return text;
+    };
+
+    const PluginDescription* pathMatch = nullptr;
+    const PluginDescription* nameMatch = nullptr;
+    const auto wantedName = normaliseName (className);
+
     for (const auto& candidate : candidates)
     {
-        std::error_code compareError;
-        if (fs::equivalent (fs::path (candidate.filePath), module, compareError))
+        if (pathMatch == nullptr)
         {
-            description = candidate;
-            return true;
+            std::error_code compareError;
+            if (fs::equivalent (fs::path (candidate.filePath), module, compareError))
+                pathMatch = &candidate;
         }
+
+        if (nameMatch == nullptr && ! wantedName.empty()
+            && normaliseName (candidate.name) == wantedName)
+            nameMatch = &candidate;
+
+        if (pathMatch != nullptr && (wantedName.empty() || nameMatch != nullptr))
+            break;
+    }
+
+    if (nameMatch != nullptr)
+    {
+        description = *nameMatch;
+        return true;
+    }
+
+    if (! wantedName.empty())
+    {
+        error = L"插件外壳中未找到指定的插件类：" + className;
+        return false;
+    }
+
+    if (pathMatch != nullptr)
+    {
+        description = *pathMatch;
+        return true;
     }
 
     // 传入的是 .vst3 目录时，扫描结果里存的是目录内的二进制路径。
@@ -195,11 +304,55 @@ LRESULT CALLBACK editorWindowProc (HWND window, UINT message, WPARAM wParam, LPA
     return DefWindowProcW (window, message, wParam, lParam);
 }
 
+/** 传给插件视图的 IPlugFrame：部分插件（UAD 等）没有它就不创建/不显示编辑器。 */
+class EditorFrame final : public Steinberg::IPlugFrame
+{
+public:
+    std::function<void (Steinberg::ViewRect&)> onResize;
+
+    Steinberg::tresult PLUGIN_API queryInterface (const Steinberg::TUID iid, void** obj) override
+    {
+        if (obj == nullptr)
+            return Steinberg::kInvalidArgument;
+        const auto requested = Steinberg::FUID::fromTUID (iid);
+        if (requested == Steinberg::FUnknown::iid || requested == Steinberg::IPlugFrame::iid)
+        {
+            *obj = static_cast<Steinberg::IPlugFrame*> (this);
+            return Steinberg::kResultOk;
+        }
+        *obj = nullptr;
+        return Steinberg::kNoInterface;
+    }
+
+    Steinberg::uint32 PLUGIN_API addRef() override { return 1; }
+    Steinberg::uint32 PLUGIN_API release() override { return 1; }
+
+    Steinberg::tresult PLUGIN_API resizeView (Steinberg::IPlugView* view,
+                                              Steinberg::ViewRect* newSize) override
+    {
+        if (view == nullptr || newSize == nullptr)
+            return Steinberg::kInvalidArgument;
+
+        // 只调整宿主窗口，不在回调里回调 view->onSize：
+        // 部分插件（UAD）在 attached 期间同步调用 resizeView，
+        // 再回调 onSize 会重入插件内部锁导致永久阻塞。
+        if (onResize)
+            onResize (*newSize);
+
+        return Steinberg::kResultOk;
+    }
+};
+
 } // namespace
 
 int wmain (int argc, wchar_t** argv)
 {
     SetConsoleOutputCP (CP_UTF8);
+
+    // 跨进程 SetParent 要求两个进程 DPI 感知一致，否则会失败
+    // （JUCE 主程序是 Per-Monitor V2）。
+    SetProcessDpiAwarenessContext (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     timeBeginPeriod (1); // 缩短空闲等待的唤醒粒度
 
     HostOptions options;
@@ -245,6 +398,8 @@ int wmain (int argc, wchar_t** argv)
     if (maximumBlockSize <= 0 || sampleRate <= 1.0)
     {
         reportError (L"共享内存中的采样率 / 块大小无效");
+        publishError (header, L"共享内存中的采样率 / 块大小无效");
+        header->stateFlags.fetch_or (kStateHostFailed);
         UnmapViewOfFile (header);
         CloseHandle (mapping);
         return 4;
@@ -273,9 +428,10 @@ int wmain (int argc, wchar_t** argv)
     // ---- 加载插件 -----------------------------------------------------------
     PluginDescription description;
     std::wstring error;
-    if (! resolvePlugin (options.pluginPath, description, error))
+    if (! resolvePlugin (options.pluginPath, options.className, description, error))
     {
         reportError (error.c_str());
+        publishError (header, error);
         header->stateFlags.fetch_or (kStateHostFailed);
         return 5;
     }
@@ -283,10 +439,14 @@ int wmain (int argc, wchar_t** argv)
     auto plugin = PluginInstance::create (description, sampleRate, maximumBlockSize, error);
     if (plugin == nullptr)
     {
-        reportError (error.empty() ? L"创建插件实例失败" : error.c_str());
+        const std::wstring reason = error.empty() ? L"创建插件实例失败" : error;
+        reportError (reason.c_str());
+        publishError (header, reason);
         header->stateFlags.fetch_or (kStateHostFailed);
         return 5;
     }
+
+    header->pluginLatencySamples.store (plugin->latencySamples(), std::memory_order_relaxed);
 
     // ---- 就绪 ---------------------------------------------------------------
     header->hostPid.store (GetCurrentProcessId(), std::memory_order_release);
@@ -323,6 +483,15 @@ int wmain (int argc, wchar_t** argv)
         bool embedded = false;
     };
     EditorState editor;
+
+    EditorFrame editorFrame;
+    editorFrame.onResize = [&editor] (Steinberg::ViewRect& size)
+    {
+        if (editor.window != nullptr)
+            SetWindowPos (editor.window, nullptr, 0, 0,
+                          std::max (1, size.getWidth()), std::max (1, size.getHeight()),
+                          SWP_NOZORDER | SWP_NOACTIVATE);
+    };
 
     enum class UiCommand : std::uint32_t
     {
@@ -361,21 +530,32 @@ int wmain (int argc, wchar_t** argv)
 
     auto openEditor = [&]() -> bool
     {
+        appendHostLog (L"openEditor 开始");
+
         if (editor.window != nullptr)
         {
             ShowWindow (editor.window, SW_SHOW);
+            SetForegroundWindow (editor.window);
+            appendHostLog (L"编辑器已存在，直接显示");
             return true;
         }
 
         auto* view = plugin->createEditor();
+        appendHostLog (view != nullptr ? L"createEditor 返回视图" : L"createEditor 返回空");
         if (view == nullptr)
+        {
             return false;
+        }
+
+        view->setFrame (&editorFrame);
+        appendHostLog (L"setFrame 完成");
 
         Steinberg::ViewRect rect {};
         view->getSize (&rect);
         editor.originalViewRect = rect;
         const int width = std::max (1, rect.getWidth());
         const int height = std::max (1, rect.getHeight());
+        appendHostLog (L"getSize=" + std::to_wstring (width) + L"x" + std::to_wstring (height));
 
         static const wchar_t* className = L"MiniMixerSandboxEditor";
         static bool registered = false;
@@ -398,20 +578,45 @@ int wmain (int argc, wchar_t** argv)
                                        GetModuleHandleW (nullptr), nullptr);
         if (window == nullptr)
         {
+            appendHostLog (L"编辑器窗口创建失败");
             view->release();
             return false;
         }
+
+        appendHostLog (L"attached 开始");
         if (view->attached (window, Steinberg::kPlatformTypeHWND) != Steinberg::kResultOk)
         {
+            appendHostLog (L"插件视图 attached 失败");
             view->release();
             DestroyWindow (window);
             return false;
         }
         view->onSize (&rect);
-        ShowWindow (window, SW_SHOW);
+        appendHostLog (L"attached 完成");
+
+        // 编辑器以独立顶层窗口呈现，居中到主屏工作区并置前。
+        RECT workArea {};
+        if (! SystemParametersInfoW (SPI_GETWORKAREA, 0, &workArea, 0))
+        {
+            workArea.left = 0;
+            workArea.top = 0;
+            workArea.right = GetSystemMetrics (SM_CXSCREEN);
+            workArea.bottom = GetSystemMetrics (SM_CYSCREEN);
+        }
+
+        const int windowWidth = width + 16;
+        const int windowHeight = height + 39;
+        SetWindowPos (window, HWND_TOP,
+                      workArea.left + ((workArea.right - workArea.left) - windowWidth) / 2,
+                      workArea.top + ((workArea.bottom - workArea.top) - windowHeight) / 2,
+                      windowWidth, windowHeight, SWP_SHOWWINDOW);
+        SetForegroundWindow (window);
         UpdateWindow (window);
         editor.window = window;
         editor.view = view;
+        appendHostLog (L"编辑器创建成功 " + std::to_wstring (width) + L"x"
+                           + std::to_wstring (height) + L" hwnd="
+                           + std::to_wstring (reinterpret_cast<std::uintptr_t> (window)));
         return true;
     };
 
@@ -457,7 +662,9 @@ int wmain (int argc, wchar_t** argv)
         SetWindowLongPtrW (editor.window, GWL_STYLE, childStyle);
         SetWindowLongPtrW (editor.window, GWL_EXSTYLE,
                            editor.originalExStyle & ~static_cast<LONG_PTR> (WS_EX_APPWINDOW));
-        SetParent (editor.window, parentWindow);
+        SetLastError (0);
+        HWND previousParent = SetParent (editor.window, parentWindow);
+        const DWORD setParentError = GetLastError();
         SetWindowPos (editor.window, nullptr, 0, 0, width, height,
                       SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
@@ -465,7 +672,17 @@ int wmain (int argc, wchar_t** argv)
         rect.right = width;
         rect.bottom = height;
         editor.view->onSize (&rect);
-        return GetParent (editor.window) == parentWindow;
+        RedrawWindow (editor.window, nullptr, nullptr,
+                      RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASE);
+
+        const bool embeddedOk = GetParent (editor.window) == parentWindow;
+        appendHostLog (L"嵌入编辑器 parent=" + std::to_wstring (reinterpret_cast<std::uintptr_t> (parentWindow))
+                           + L" 有效=" + (IsWindow (parentWindow) ? L"是" : L"否")
+                           + L" 尺寸=" + std::to_wstring (width) + L"x" + std::to_wstring (height)
+                           + L" 错误=" + std::to_wstring (setParentError)
+                           + L" 结果=" + (embeddedOk ? L"成功" : L"失败"));
+        (void) previousParent;
+        return embeddedOk;
     };
 
     auto detachEditor = [&]() -> bool
@@ -485,9 +702,14 @@ int wmain (int argc, wchar_t** argv)
         return true;
     };
 
-    // GUI 线程：持续泵消息，收到任务后执行并写回控制应答。
-    std::thread uiThread ([&]()
+    // UI 循环由主线程执行：UAD 等插件的 IPlugView::attached 会等待
+    // 主线程消息队列，若在子线程里调用会永久阻塞。
+    // 插件 UI（iZotope 等）依赖 COM/OLE，必须先初始化，否则 createView 失败。
+    auto uiLoop = [&]()
     {
+        const HRESULT oleResult = OleInitialize (nullptr);
+        (void) oleResult;
+
         for (;;)
         {
             MSG message {};
@@ -506,6 +728,8 @@ int wmain (int argc, wchar_t** argv)
 
             if (job.command != UiCommand::none)
             {
+                appendHostLog (L"GUI 执行命令 " + std::to_wstring (static_cast<int> (job.command)));
+
                 auto status = ControlStatus::ok;
                 std::uint64_t result = 0;
                 int viewWidth = 0;
@@ -569,7 +793,10 @@ int wmain (int argc, wchar_t** argv)
         }
 
         closeEditor();
-    });
+
+        if (SUCCEEDED (oleResult))
+            OleUninitialize();
+    };
 
     // 控制命令就地处理：插件始终只被本线程访问，无需额外加锁。
     auto serviceControl = [&]()
@@ -604,7 +831,7 @@ int wmain (int argc, wchar_t** argv)
                 static_cast<int> (control.viewHeight.load (std::memory_order_relaxed)));
             if (! queued)
             {
-                // 上一条编辑器命令尚未完成（客户端已超时）：直接判失败。
+                appendHostLog (L"编辑器命令入队失败（上一条未完成）");
                 control.result.store (0, std::memory_order_relaxed);
                 control.payloadSize.store (0, std::memory_order_relaxed);
                 control.status.store (static_cast<std::uint32_t> (ControlStatus::failed),
@@ -658,6 +885,10 @@ int wmain (int argc, wchar_t** argv)
                 break;
         }
 
+        // 参数 / 预设变化可能触发延迟改变（如过采样开关），立即刷新。
+        if (status == ControlStatus::ok)
+            header->pluginLatencySamples.store (plugin->latencySamples(), std::memory_order_relaxed);
+
         control.result.store (result, std::memory_order_relaxed);
         control.payloadSize.store (payloadSize, std::memory_order_relaxed);
         control.status.store (static_cast<std::uint32_t> (status), std::memory_order_relaxed);
@@ -672,6 +903,9 @@ int wmain (int argc, wchar_t** argv)
     for (int channel = 0; channel < kChannelCount; ++channel)
         inputCopy[channel].assign (static_cast<std::size_t> (maximumBlockSize), 0.0f);
 
+    // 音频处理放到独立线程，主线程专门负责消息泵与插件窗口。
+    auto audioLoop = [&]()
+    {
     for (;;)
     {
         if (parent != nullptr && WaitForSingleObject (parent, 0) == WAIT_OBJECT_0)
@@ -751,6 +985,11 @@ int wmain (int argc, wchar_t** argv)
         header->lastProcessUs.store (
             static_cast<std::int64_t> (ticksToUs (finish.QuadPart - start.QuadPart, frequency.QuadPart)),
             std::memory_order_relaxed);
+
+        // 插件可能在运行中改变延迟（过采样、线性相位等），
+        // 每块刷新一次，客户端与界面即可拿到最新值。
+        header->pluginLatencySamples.store (plugin->latencySamples(), std::memory_order_relaxed);
+
         header->processCount.fetch_add (1, std::memory_order_relaxed);
 
         header->responseSeq.store (request, std::memory_order_release);
@@ -761,12 +1000,19 @@ int wmain (int argc, wchar_t** argv)
     header->stateFlags.fetch_and (~kStateHostReady, std::memory_order_acq_rel);
     header->hostPid.store (0, std::memory_order_release);
 
-    // GUI 线程自己关闭编辑器；必须在销毁插件之前完成。
+    // 父进程已退出：通知 UI 循环结束（主线程正在其中泵消息）。
     uiQuit.store (true, std::memory_order_release);
     if (uiWakeEvent != nullptr)
         SetEvent (uiWakeEvent);
-    if (uiThread.joinable())
-        uiThread.join();
+    };
+
+    std::thread audioThread ([&] { audioLoop(); });
+    uiLoop();
+    uiQuit.store (true, std::memory_order_release);
+    if (uiWakeEvent != nullptr)
+        SetEvent (uiWakeEvent);
+    if (audioThread.joinable())
+        audioThread.join();
     if (uiWakeEvent != nullptr)
     {
         CloseHandle (uiWakeEvent);

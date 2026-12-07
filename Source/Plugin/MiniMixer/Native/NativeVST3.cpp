@@ -9,6 +9,7 @@
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 #include "public.sdk/source/vst/hosting/module.h"
@@ -323,7 +324,8 @@ private:
     int count = 0;
 };
 
-class ComponentHandler final : public Steinberg::Vst::IComponentHandler
+class ComponentHandler final : public Steinberg::Vst::IComponentHandler,
+                               public Steinberg::Vst::IComponentHandler2
 {
 public:
     Steinberg::tresult PLUGIN_API queryInterface (const Steinberg::TUID iid, void** obj) override
@@ -335,6 +337,11 @@ public:
             *obj = static_cast<Steinberg::Vst::IComponentHandler*> (this);
             return kResultOk;
         }
+        if (requested == Steinberg::Vst::IComponentHandler2::iid)
+        {
+            *obj = static_cast<Steinberg::Vst::IComponentHandler2*> (this);
+            return kResultOk;
+        }
         *obj = nullptr;
         return Steinberg::kNoInterface;
     }
@@ -344,6 +351,12 @@ public:
     Steinberg::tresult PLUGIN_API beginEdit (Steinberg::Vst::ParamID) override { return kResultOk; }
     Steinberg::tresult PLUGIN_API endEdit (Steinberg::Vst::ParamID) override { return kResultOk; }
     Steinberg::tresult PLUGIN_API restartComponent (Steinberg::int32) override { return kResultOk; }
+
+    // IComponentHandler2：部分插件（iZotope 等）在初始化/处理时会查询该接口。
+    Steinberg::tresult PLUGIN_API setDirty (Steinberg::TBool) override { return kResultOk; }
+    Steinberg::tresult PLUGIN_API requestOpenEditor (Steinberg::FIDString) override { return kResultOk; }
+    Steinberg::tresult PLUGIN_API startGroupEdit () override { return kResultOk; }
+    Steinberg::tresult PLUGIN_API finishGroupEdit () override { return kResultOk; }
 
     Steinberg::tresult PLUGIN_API performEdit (Steinberg::Vst::ParamID id,
                                                 Steinberg::Vst::ParamValue value) override
@@ -433,9 +446,18 @@ std::vector<PluginDescription> scanPlugins (const std::vector<std::wstring>& dir
         if (cancelled != nullptr && cancelled->load())
             break;
         std::error_code error;
-        if (! fs::is_directory (fs::path (directory), error))
+        const fs::path input (directory);
+        // 允许直接传入单个 .vst3 文件：沙箱宿主只解析目标插件，
+        // 避免为了加载一个插件去扫描并加载整个父目录下的所有插件。
+        if (fs::is_regular_file (input, error))
+        {
+            if (isVst3Path (input) && ! isResidue (input))
+                files.push_back (input);
             continue;
-        for (fs::recursive_directory_iterator iterator (fs::path (directory), error), end;
+        }
+        if (! fs::is_directory (input, error))
+            continue;
+        for (fs::recursive_directory_iterator iterator (input, error), end;
              iterator != end && ! error; iterator.increment (error))
         {
             if (cancelled != nullptr && cancelled->load())
@@ -511,6 +533,12 @@ struct PluginInstance::Impl
     ParameterChanges parameterChanges;
     std::vector<Steinberg::Vst::AudioBusBuffers> inputBuses;
     std::vector<Steinberg::Vst::AudioBusBuffers> outputBuses;
+    int inputChannelCount = 2;    // 主输入总线实际使用的声道数（0/1/2）
+    int outputChannelCount = 2;   // 主输出总线实际使用的声道数（1/2）
+    std::vector<float> monoInput; // 单声道插件的降混输入缓冲
+    // 多数插件会读取 processContext（iZotope 等会直接解引用），必须提供有效对象。
+    Steinberg::Vst::ProcessContext processContext {};
+    Steinberg::int64 projectTimeSamples = 0;
     bool componentInitialized = false;
     bool controllerInitialized = false;
     bool controllerSeparate = false;
@@ -649,57 +677,125 @@ struct PluginInstance::Impl
                                                                  Steinberg::Vst::SpeakerArr::kEmpty);
         std::vector<Steinberg::Vst::SpeakerArrangement> outputs (static_cast<std::size_t> (outputCount),
                                                                   Steinberg::Vst::SpeakerArr::kEmpty);
-        if (inputCount > 0) inputs[0] = Steinberg::Vst::SpeakerArr::kStereo;
-        outputs[0] = Steinberg::Vst::SpeakerArr::kStereo;
-        processor->setBusArrangements (inputs.data(), inputCount, outputs.data(), outputCount);
 
-        Steinberg::Vst::SpeakerArrangement outputArrangement = Steinberg::Vst::SpeakerArr::kEmpty;
-        processor->getBusArrangement (Steinberg::Vst::kOutput, 0, outputArrangement);
-        if (outputArrangement != Steinberg::Vst::SpeakerArr::kStereo)
-        {
-            error = L"插件不支持立体声输出";
-            return false;
-        }
-        if (inputCount > 0)
-        {
-            Steinberg::Vst::SpeakerArrangement inputArrangement = Steinberg::Vst::SpeakerArr::kEmpty;
-            processor->getBusArrangement (Steinberg::Vst::kInput, 0, inputArrangement);
-            if (inputArrangement != Steinberg::Vst::SpeakerArr::kStereo)
-            {
-                error = L"插件不支持立体声输入";
-                return false;
-            }
-        }
-
-        for (Steinberg::int32 bus = 0; bus < inputCount; ++bus)
-            component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, bus == 0);
-        for (Steinberg::int32 bus = 0; bus < outputCount; ++bus)
-            component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kOutput, bus, bus == 0);
-        inputBuses.resize (static_cast<std::size_t> (inputCount));
-        outputBuses.resize (static_cast<std::size_t> (outputCount));
+        // 依次尝试 立体声/立体声 → 单声道/立体声 → 立体声/单声道 → 单声道/单声道。
+        // setBusArrangements 的返回值不可靠（WaveShell 等外壳会返回 kResultFalse
+        // 但仍然应用布局），因此以 getBusArrangement 读回结果 + setActive 是否成功为准，
+        // 与 JUCE 自带 VST3 宿主的处理方式一致。
+        struct LayoutCandidate { int input; int output; };
+        static constexpr LayoutCandidate candidates[] { { 2, 2 }, { 1, 2 }, { 2, 1 }, { 1, 1 } };
 
         Steinberg::Vst::ProcessSetup setup {};
         setup.processMode = Steinberg::Vst::kRealtime;
         setup.symbolicSampleSize = Steinberg::Vst::kSample32;
         setup.maxSamplesPerBlock = std::max (1, maximumBlockSize);
         setup.sampleRate = sampleRate > 1.0 ? sampleRate : 44100.0;
-        if (processor->canProcessSampleSize (Steinberg::Vst::kSample32) != kResultOk
-            || processor->setupProcessing (setup) != kResultOk)
+
+        if (processor->canProcessSampleSize (Steinberg::Vst::kSample32) != kResultOk)
         {
-            error = L"插件不接受当前采样率或 32 位浮点处理";
+            error = L"插件不接受 32 位浮点处理";
             return false;
         }
-        if (component->setActive (true) != kResultOk)
+
+        bool layoutResolved = false;
+        Steinberg::Vst::SpeakerArrangement nullArrangement {};
+        for (const auto& candidate : candidates)
         {
-            error = L"插件激活失败";
+            if (inputCount > 0)
+                inputs[0] = candidate.input == 1 ? Steinberg::Vst::SpeakerArr::kMono
+                                                 : Steinberg::Vst::SpeakerArr::kStereo;
+            outputs[0] = candidate.output == 1 ? Steinberg::Vst::SpeakerArr::kMono
+                                               : Steinberg::Vst::SpeakerArr::kStereo;
+
+            // 部分插件在收到 nullptr 时会崩溃，空数组时传哑元指针。
+            // 与 JUCE 的顺序保持一致：先 setupProcessing，再设置总线布局、激活总线。
+            if (processor->setupProcessing (setup) != kResultOk)
+                continue;
+
+            processor->setBusArrangements (inputCount > 0 ? inputs.data() : &nullArrangement, inputCount,
+                                           outputs.data(), outputCount);
+
+            Steinberg::Vst::SpeakerArrangement actualOutput = Steinberg::Vst::SpeakerArr::kEmpty;
+            if (processor->getBusArrangement (Steinberg::Vst::kOutput, 0, actualOutput) == kResultOk
+                && actualOutput != Steinberg::Vst::SpeakerArr::kEmpty
+                && actualOutput != outputs[0])
+                continue;
+
+            if (inputCount > 0)
+            {
+                Steinberg::Vst::SpeakerArrangement actualInput = Steinberg::Vst::SpeakerArr::kEmpty;
+                if (processor->getBusArrangement (Steinberg::Vst::kInput, 0, actualInput) == kResultOk
+                    && actualInput != Steinberg::Vst::SpeakerArr::kEmpty
+                    && actualInput != inputs[0])
+                    continue;
+            }
+
+            for (Steinberg::int32 bus = 0; bus < inputCount; ++bus)
+                component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, bus == 0);
+            for (Steinberg::int32 bus = 0; bus < outputCount; ++bus)
+                component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kOutput, bus, bus == 0);
+
+            if (component->setActive (true) != kResultOk)
+            {
+                component->setActive (false);
+                continue;
+            }
+
+            inputChannelCount = inputCount > 0 ? candidate.input : 0;
+            outputChannelCount = candidate.output;
+
+            // 以插件最终读回的布局为准，避免请求与实际不一致时传错声道数。
+            auto applyActual = [] (Steinberg::Vst::SpeakerArrangement actual, int& channels)
+            {
+                if (actual == Steinberg::Vst::SpeakerArr::kMono)
+                    channels = 1;
+                else if (actual == Steinberg::Vst::SpeakerArr::kStereo)
+                    channels = 2;
+            };
+
+            Steinberg::Vst::SpeakerArrangement finalOutput = Steinberg::Vst::SpeakerArr::kEmpty;
+            if (processor->getBusArrangement (Steinberg::Vst::kOutput, 0, finalOutput) == kResultOk)
+                applyActual (finalOutput, outputChannelCount);
+
+            if (inputCount > 0)
+            {
+                Steinberg::Vst::SpeakerArrangement finalInput = Steinberg::Vst::SpeakerArr::kEmpty;
+                if (processor->getBusArrangement (Steinberg::Vst::kInput, 0, finalInput) == kResultOk)
+                    applyActual (finalInput, inputChannelCount);
+            }
+
+            layoutResolved = true;
+            break;
+        }
+
+        if (! layoutResolved)
+        {
+            error = L"插件不支持立体声或单声道总线布局（输入 "
+                    + std::to_wstring (inputCount) + L" 组 / 输出 "
+                    + std::to_wstring (outputCount) + L" 组总线）";
             return false;
         }
+
         active = true;
-        if (processor->setProcessing (true) != kResultOk)
-        {
-            error = L"插件无法进入处理状态";
-            return false;
-        }
+
+        processContext.sampleRate = setup.sampleRate;
+        processContext.tempo = 120.0;
+        processContext.timeSigNumerator = 4;
+        processContext.timeSigDenominator = 4;
+        processContext.state = Steinberg::Vst::ProcessContext::kPlaying
+                             | Steinberg::Vst::ProcessContext::kTempoValid
+                             | Steinberg::Vst::ProcessContext::kTimeSigValid
+                             | Steinberg::Vst::ProcessContext::kContTimeValid;
+        projectTimeSamples = 0;
+
+        if (inputChannelCount == 1)
+            monoInput.assign (static_cast<std::size_t> (std::max (1, maximumBlockSize)), 0.0f);
+
+        inputBuses.resize (static_cast<std::size_t> (inputCount));
+        outputBuses.resize (static_cast<std::size_t> (outputCount));
+        // 部分插件（iZotope 等）会返回非 OK，但仍然可以正常处理。
+        // JUCE 自带 VST3 宿主同样只告警不失败，这里保持一致。
+        processor->setProcessing (true);
         processing = true;
         return true;
     }
@@ -785,15 +881,36 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
     std::fill (outputs[1], outputs[1] + numSamples, 0.0f);
 
     float* inputChannels[2] = { nullptr, nullptr };
-    if (inputs != nullptr)
+
+    if (inputs != nullptr && impl->inputChannelCount > 0)
     {
-        inputChannels[0] = const_cast<float*> (inputs[0]);
-        inputChannels[1] = const_cast<float*> (inputs[1]);
+        if (impl->inputChannelCount == 1)
+        {
+            // 单声道插件：把立体声输入降混为单声道（右声道缺失时直接用左声道）。
+            if (impl->monoInput.size() >= static_cast<std::size_t> (numSamples))
+            {
+                for (int index = 0; index < numSamples; ++index)
+                    impl->monoInput[static_cast<std::size_t> (index)] =
+                        inputs[1] != nullptr ? 0.5f * (inputs[0][index] + inputs[1][index])
+                                             : inputs[0][index];
+                inputChannels[0] = impl->monoInput.data();
+            }
+            else
+            {
+                inputChannels[0] = const_cast<float*> (inputs[0]);
+            }
+        }
+        else
+        {
+            inputChannels[0] = const_cast<float*> (inputs[0]);
+            inputChannels[1] = const_cast<float*> (inputs[1]);
+        }
     }
+
     for (std::size_t index = 0; index < impl->inputBuses.size(); ++index)
     {
         auto& bus = impl->inputBuses[index];
-        bus.numChannels = index == 0 && inputs != nullptr ? 2 : 0;
+        bus.numChannels = index == 0 && inputs != nullptr ? impl->inputChannelCount : 0;
         bus.silenceFlags = 0;
         bus.channelBuffers32 = index == 0 && inputs != nullptr ? inputChannels : nullptr;
     }
@@ -801,13 +918,19 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
     for (std::size_t index = 0; index < impl->outputBuses.size(); ++index)
     {
         auto& bus = impl->outputBuses[index];
-        bus.numChannels = index == 0 ? 2 : 0;
+        bus.numChannels = index == 0 ? impl->outputChannelCount : 0;
         bus.silenceFlags = 0;
         bus.channelBuffers32 = index == 0 ? outputChannels : nullptr;
     }
 
     impl->parameterChanges.clear();
     impl->handler.drainInto (impl->parameterChanges);
+    impl->processContext.projectTimeSamples = impl->projectTimeSamples;
+    impl->processContext.continousTimeSamples =
+        impl->processContext.sampleRate > 1.0
+            ? static_cast<double> (impl->projectTimeSamples) / impl->processContext.sampleRate
+            : 0.0;
+
     Steinberg::Vst::ProcessData data {};
     data.processMode = Steinberg::Vst::kRealtime;
     data.symbolicSampleSize = Steinberg::Vst::kSample32;
@@ -817,13 +940,29 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
     data.inputs = impl->inputBuses.data();
     data.outputs = impl->outputBuses.data();
     data.inputParameterChanges = &impl->parameterChanges;
-    return impl->processor->process (data) == kResultOk;
+    data.processContext = &impl->processContext;
+    const auto result = impl->processor->process (data);
+
+    if (result == kResultOk)
+        impl->projectTimeSamples += numSamples;
+
+    // 单声道输出插件：复制到右声道，避免沙箱立体声通道只剩左声道有声。
+    if (result == kResultOk && impl->outputChannelCount == 1 && outputs[1] != nullptr)
+        std::copy (outputs[0], outputs[0] + numSamples, outputs[1]);
+
+    return result == kResultOk;
 }
 
 int PluginInstance::parameterCount() const
 {
     return impl == nullptr || impl->controller == nullptr
         ? 0 : static_cast<int> (impl->controller->getParameterCount());
+}
+
+int PluginInstance::latencySamples() const
+{
+    return impl == nullptr || impl->processor == nullptr
+        ? 0 : static_cast<int> (impl->processor->getLatencySamples());
 }
 
 bool PluginInstance::setParameter (Steinberg::Vst::ParamID parameterId, double normalizedValue)

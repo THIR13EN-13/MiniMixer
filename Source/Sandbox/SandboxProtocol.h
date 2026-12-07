@@ -28,12 +28,13 @@ namespace sandbox
 {
 
 constexpr std::uint32_t kMagic = 0x424D534Du; // 'MSMB'
-constexpr std::uint32_t kProtocolVersion = 2; // v2：新增编辑器嵌入命令
+constexpr std::uint32_t kProtocolVersion = 4; // v4：新增插件延迟上报
 
 constexpr int kChannelCount = 2;
 constexpr int kMaxBlockSize = 2048;
 constexpr int kSlotCount = 2;               // 双槽乒乓
 constexpr int kMaxParamPoints = 64;
+constexpr int kMaxErrorBytes = 1024;
 
 // SharedHeader::stateFlags 位定义
 constexpr std::uint32_t kStateHostReady = 1u << 0;  // 宿主已加载插件并可处理
@@ -119,6 +120,9 @@ struct alignas (64) SharedHeader
     std::atomic<std::uint32_t> responseSeq { 0 };   // 宿主最近完成的块序号
     std::atomic<std::uint64_t> processCount { 0 };  // 宿主累计处理块数
     std::atomic<std::int64_t> lastProcessUs { 0 };  // 宿主侧插件处理耗时（µs）
+    std::atomic<std::int32_t> pluginLatencySamples { 0 }; // 插件上报的处理延迟（采样）
+    std::atomic<std::uint32_t> errorLength { 0 };   // 宿主失败原因（UTF-8）字节数
+    char errorText[kMaxErrorBytes] {};              // 宿主失败原因，客户端据此显示具体错误
 
     ControlBlock control;                           // 参数 / 状态控制通道
     AudioSlot slots[kSlotCount];

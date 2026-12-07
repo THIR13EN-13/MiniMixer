@@ -26,7 +26,9 @@ struct PluginMonitorSnapshot
 {
     std::vector<PluginMonitorEntry> entries;
     double sampleRate = 44100.0;
-    int deviceLatencySamples = 0;
+    int deviceLatencySamples = 0;          // 主设备输出缓冲延迟
+    int inputLatencySamples = 0;           // 主设备输入缓冲延迟
+    int maxActiveChainLatencySamples = 0;  // 主设备直接输出轨道中最长的激活效果链
 };
 
 class PluginMonitorContent  : public juce::Component,
@@ -72,8 +74,9 @@ private:
     std::vector<PluginMonitorEntry> entries;
     double sampleRate = 44100.0;
     int deviceLatencySamples = 0;
+    int inputLatencySamples = 0;
     double totalCpuPercent = 0.0;
-    int totalPluginLatencySamples = 0;
+    int activeChainLatencySamples = 0;
 
     juce::Rectangle<int> tableArea;
     juce::Rectangle<int> columnHeaderArea;
