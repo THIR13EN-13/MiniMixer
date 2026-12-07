@@ -1,0 +1,10 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(CurrentVCTargetsPath)\Microsoft.CppCommon.targets" />
+  <Import Project="$(CurrentVCTargetsPath)\Microsoft.Cpp.WindowsSDK.targets" />
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\x64\ImportAfter\WDK.x64.WindowsDriverCommonToolset.Platform.Targets" />
+  <PropertyGroup>
+    <!-- WDK 26100 ships its build tasks with the 17.0 assembly suffix. -->
+    <VisualStudioVersion>17.0</VisualStudioVersion>
+  </PropertyGroup>
+  <Import Project="$(WDKContentRoot)build\$(WDKBuildFolder)\WindowsDriver.Common.targets" />
+</Project>

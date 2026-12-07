@@ -1,0 +1,18 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- MiniMixer targets Windows 10/11 x64 with the 26100 WDK only. -->
+  <PropertyGroup>
+    <Valid_NTTARGETVERSIONS>$(_NT_TARGET_VERSION_WIN11_GE);$(_NT_TARGET_VERSION_WIN10_NI);$(_NT_TARGET_VERSION_WIN10_CO);$(_NT_TARGET_VERSION_WIN10_FE);$(_NT_TARGET_VERSION_WIN10_MN);$(_NT_TARGET_VERSION_WIN10_VB)</Valid_NTTARGETVERSIONS>
+    <_NT_TARGET_VERSION Condition="'$(_NT_TARGET_VERSION)' == ''">$(_NT_TARGET_VERSION_WIN11_GE)</_NT_TARGET_VERSION>
+    <CURRENT_NTDDI_VERSION>0x0A000010</CURRENT_NTDDI_VERSION>
+    <CURRENT_WIN32_WINNT_VERSION>0x0A00</CURRENT_WIN32_WINNT_VERSION>
+    <SUBSYSTEM_VERSION_LATEST>10.00</SUBSYSTEM_VERSION_LATEST>
+    <NTDDI_VERSION Condition="'$(NTDDI_VERSION)' == ''">$(CURRENT_NTDDI_VERSION)</NTDDI_VERSION>
+    <WIN32_WINNT_VERSION Condition="'$(WIN32_WINNT_VERSION)' == ''">$(CURRENT_WIN32_WINNT_VERSION)</WIN32_WINNT_VERSION>
+    <WINVER_VERSION Condition="'$(WINVER_VERSION)' == ''">$(WIN32_WINNT_VERSION)</WINVER_VERSION>
+    <SUBSYSTEM_NATVER Condition="'$(SUBSYSTEM_NATVER)' == ''">$(SUBSYSTEM_VERSION_LATEST)</SUBSYSTEM_NATVER>
+    <OverrideTargetVersionDefines Condition="'$(OverrideTargetVersionDefines)' == ''">false</OverrideTargetVersionDefines>
+    <MIDL_TARGET Condition="'$(MIDL_TARGET)' == ''">$(MIDL_TARGET_VISTA)</MIDL_TARGET>
+    <DDKSpec>winV10.0</DDKSpec>
+    <Inf2CatWindowsVersionList Condition="'$(Inf2CatWindowsVersionList)' == ''">10_$(DDKPlatform)</Inf2CatWindowsVersionList>
+  </PropertyGroup>
+</Project>

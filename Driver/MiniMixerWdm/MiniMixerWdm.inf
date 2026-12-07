@@ -1,0 +1,138 @@
+; MiniMixerWdm.inf
+;
+; Minimal WDM audio adapter (PortCls), modelled on the working WDM2VST
+; device: one wave filter with four pins and one topology filter with four
+; pins.  The topology filter exposes exactly two endpoints:
+;
+;   EP\0 : MiniMixer PLAYBACK     (render)
+;   EP\1 : MiniMixer REC          (capture)
+
+[Version]
+Signature="$Windows NT$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=11/26/2026,1.0.0.5
+CatalogFile=MiniMixerWdm.cat
+PnpLockdown=1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MiniMixerWdm.sys = 1,,
+
+[DestinationDirs]
+MiniMixerWdm.CopyList=12
+
+[Manufacturer]
+%MfgName% = MiniMixerWdmModels,NTamd64
+
+[MiniMixerWdmModels.NTamd64]
+%DeviceDesc% = MiniMixerWdm, Root\MiniMixerWdm2
+
+;--------------------------------------------------------------------------
+; Install
+;--------------------------------------------------------------------------
+[MiniMixerWdm]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration,WDMAudio.Registration
+CopyFiles=MiniMixerWdm.CopyList
+AddReg=MiniMixerWdm.AddReg
+
+[MiniMixerWdm.CopyList]
+MiniMixerWdm.sys
+
+[MiniMixerWdm.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,MiniMixerWdm.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%DeviceDesc%
+
+;--------------------------------------------------------------------------
+; Interfaces (auto-applied <DDInstall>.Interfaces section)
+;
+; One wave filter and one topology filter, exactly like WDM2VST.  The wave
+; filter carries both KSCATEGORY_RENDER and KSCATEGORY_CAPTURE; the topology
+; filter carries both endpoint definitions.
+;--------------------------------------------------------------------------
+[MiniMixerWdm.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave%,MiniMixerWdm.I.Wave
+AddInterface=%KSCATEGORY_RENDER%,%KSNAME_Wave%,MiniMixerWdm.I.Wave
+AddInterface=%KSCATEGORY_CAPTURE%,%KSNAME_Wave%,MiniMixerWdm.I.Wave
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Topology%,MiniMixerWdm.I.Topology
+AddInterface=%KSCATEGORY_TOPOLOGY%,%KSNAME_Topology%,MiniMixerWdm.I.Topology
+
+[MiniMixerWdm.I.Wave]
+AddReg=MiniMixerWdm.I.Wave.AddReg
+
+[MiniMixerWdm.I.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveFriendlyName%
+
+[MiniMixerWdm.I.Topology]
+AddReg=MiniMixerWdm.I.Topology.AddReg,MiniMixerWdm.EP
+
+[MiniMixerWdm.I.Topology.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopoFriendlyName%
+
+; --- Endpoint 0: "MiniMixer PLAYBACK" (render) ---
+; --- Endpoint 1: "MiniMixer REC" (capture) ---
+[MiniMixerWdm.EP]
+HKR,"EP\\0", %PKEY_AudioEndpoint_Association%,,%KSNODETYPE_SPEAKER%
+HKR,"EP\\0", %PKEY_Device_DeviceDesc%,,"MiniMixer PLAYBACK"
+HKR,"EP\\0", %PKEY_Device_FriendlyName%,,"MiniMixer PLAYBACK"
+HKR,"EP\\0", %PKEY_AudioEngine_DeviceFormat%, 0x00000001, FF,FE,02,00,80,BB,00,00,00,DC,05,00,08,00,20,00,16,00,20,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+HKR,"EP\\1", %PKEY_AudioEndpoint_Association%,,%KSNODETYPE_MULTITRACK_RECORDER%
+HKR,"EP\\1", %PKEY_Device_DeviceDesc%,,"MiniMixer REC"
+HKR,"EP\\1", %PKEY_Device_FriendlyName%,,"MiniMixer REC"
+HKR,"EP\\1", %PKEY_AudioDevice_EnableEndpointByDefault%,0x00010001,0x00000201
+HKR,"EP\\1", %PKEY_AudioEngine_DeviceFormat%, 0x00000001, FF,FE,02,00,80,BB,00,00,00,DC,05,00,08,00,20,00,16,00,20,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+;--------------------------------------------------------------------------
+; Service
+;--------------------------------------------------------------------------
+[MiniMixerWdm.Services]
+AddService=MiniMixerWdm,0x00000002,MiniMixerWdm.Service
+
+[MiniMixerWdm.Service]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\MiniMixerWdm.sys
+
+;--------------------------------------------------------------------------
+; Strings
+;--------------------------------------------------------------------------
+[Strings]
+ProviderName="MiniMixer"
+MfgName="MiniMixer"
+DiskName="MiniMixer WDM Driver Disk"
+DeviceDesc="MiniMixer Virtual Audio"
+ServiceDesc="MiniMixer Virtual Audio Driver"
+WaveFriendlyName="MiniMixer Wave"
+TopoFriendlyName="MiniMixer Topology"
+
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+
+KSCATEGORY_AUDIO    = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER   = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE  = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+
+KSNODETYPE_SPEAKER = "{DFF21CE1-F70F-11D0-B917-00A0C9223196}"
+KSNODETYPE_MULTITRACK_RECORDER = "{DFF220F2-F70F-11D0-B917-00A0C9223196}"
+
+PKEY_AudioEndpoint_Association="{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_Device_DeviceDesc="{a45c254e-df1c-4efd-8020-67d146a850e0},2"
+PKEY_Device_FriendlyName="{a45c254e-df1c-4efd-8020-67d146a850e0},14"
+PKEY_AudioEngine_DeviceFormat="{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0"
+PKEY_AudioDevice_EnableEndpointByDefault="{F3E80BEF-1723-4FF2-BCC4-7F83DC5E46D4},4"
+
+KSNAME_Wave="Wave1"
+KSNAME_Topology="Topology1"

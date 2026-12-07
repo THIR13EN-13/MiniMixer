@@ -1,0 +1,107 @@
+diff --git a/modules/juce_gui_basics/native/juce_Windowing_windows.cpp b/modules/juce_gui_basics/native/juce_Windowing_windows.cpp
+--- a/modules/juce_gui_basics/native/juce_Windowing_windows.cpp
++++ b/modules/juce_gui_basics/native/juce_Windowing_windows.cpp
+@@ -4973,10 +4973,14 @@
+ };
+
+ extern bool juce_isRunningInWine();
+
++#ifndef JUCE_DEFAULT_RENDERING_ENGINE
++ #define JUCE_DEFAULT_RENDERING_ENGINE 1
++#endif
++
+ ComponentPeer* Component::createNewPeer (const DesktopWindowOptions& options)
+ {
+-    const auto renderer = juce_isRunningInWine() ? 0 : 1;
++    const auto renderer = juce_isRunningInWine() ? 0 : JUCE_DEFAULT_RENDERING_ENGINE;
+     return new HWNDComponentPeer { *this, options.getStyleFlags(), options.getAssociatedComponent(),
+                                    (HWND) options.getParentHWND(), false, renderer };
+ }
+diff --git a/modules/juce_graphics/native/juce_Direct2DImage_windows.cpp b/modules/juce_graphics/native/juce_Direct2DImage_windows.cpp
+--- a/modules/juce_graphics/native/juce_Direct2DImage_windows.cpp
++++ b/modules/juce_graphics/native/juce_Direct2DImage_windows.cpp
+@@ -1048,8 +1048,12 @@
+ extern bool juce_isRunningInWine();
+
++#ifndef JUCE_DEFAULT_RENDERING_ENGINE
++ #define JUCE_DEFAULT_RENDERING_ENGINE 1
++#endif
++
+ //==============================================================================
+ ImagePixelData::Ptr NativeImageType::create (Image::PixelFormat format, int width, int height, bool clearImage) const
+ {
+-    if (! juce_isRunningInWine())
++    if (JUCE_DEFAULT_RENDERING_ENGINE != 0 && ! juce_isRunningInWine())
+     {
+         SharedResourcePointer<DirectX> directX;
+diff --git a/modules/juce_gui_basics/juce_gui_basics.cpp b/modules/juce_gui_basics/juce_gui_basics.cpp
+--- a/modules/juce_gui_basics/juce_gui_basics.cpp
++++ b/modules/juce_gui_basics/juce_gui_basics.cpp
+@@ -198,4 +198,8 @@
+ #elif JUCE_WINDOWS
++ #ifndef JUCE_DEFAULT_RENDERING_ENGINE
++  #define JUCE_DEFAULT_RENDERING_ENGINE 1
++ #endif
++
+  #include <juce_core/detail/juce_FunctionPointerDestructor.h>
+  #include <juce_graphics/native/juce_Direct2DMetrics_windows.h>
+  #include <juce_graphics/native/juce_Direct2DGraphicsContext_windows.h>
+diff --git a/modules/juce_gui_basics/native/juce_VBlank_windows.cpp b/modules/juce_gui_basics/native/juce_VBlank_windows.cpp
+--- a/modules/juce_gui_basics/native/juce_VBlank_windows.cpp
++++ b/modules/juce_gui_basics/native/juce_VBlank_windows.cpp
+@@ -64,4 +64,5 @@
+     void updateMonitor()
+     {
+-        monitor = getMonitorFromOutput (output);
++        if (output != nullptr)
++            monitor = getMonitorFromOutput (output);
+     }
+@@ -116,7 +117,12 @@
+     void run() override
+     {
+         for (;;)
+         {
+-            if (output->WaitForVBlank() == S_OK)
++           #if JUCE_DEFAULT_RENDERING_ENGINE == 0
++            if (output == nullptr)
++                sleep (16);
++           #endif
++
++            if ((output != nullptr ? output->WaitForVBlank() : S_OK) == S_OK)
+             {
+                 const auto now = Time::getMillisecondCounterHiRes();
+@@ -215,6 +221,9 @@
+         if (threadWithListener != threads.end())
+             removeListener (threadWithListener, listener);
+
++       #if JUCE_DEFAULT_RENDERING_ENGINE == 0
++        threads.emplace_back (std::make_unique<VBlankThread> (ComSmartPtr<IDXGIOutput> {}, monitor, listener));
++       #else
+         for (const auto& adapter : directX->adapters.getAdapterArray())
+         {
+             for (UINT i = 0;; ++i)
+@@ -234,7 +243,8 @@
+                 threads.emplace_back (std::make_unique<VBlankThread> (output, monitor, listener));
+                 break;
+             }
+         }
++       #endif
+     }
+
+     void removeListener (const ComponentPeer::VBlankListener& listener)
+@@ -247,6 +257,8 @@
+     void reconfigureDisplays()
+     {
++       #if JUCE_DEFAULT_RENDERING_ENGINE != 0
+         directX->adapters.updateAdapters();
++       #endif
+
+         for (auto& thread : threads)
+             thread->updateMonitor();
+@@ -293,4 +305,6 @@
+     Threads threads;
++   #if JUCE_DEFAULT_RENDERING_ENGINE != 0
+     SharedResourcePointer<DirectX> directX;
++   #endif
+
+     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (VBlankDispatcher)

@@ -1,0 +1,11 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <AdditionalVCTargetsPath>$(MSBuildThisFileDirectory)MSBuild\</AdditionalVCTargetsPath>
+    <WDKContentRoot Condition="'$(WDKContentRoot)' == ''">C:\Program Files (x86)\Windows Kits\10\</WDKContentRoot>
+    <WDKBuildFolder Condition="'$(WDKBuildFolder)' == ''">10.0.26100.0</WDKBuildFolder>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <SkipPackageVerification>true</SkipPackageVerification>
+    <ApiValidator_Enable>false</ApiValidator_Enable>
+    <IsKernelModeToolset>true</IsKernelModeToolset>
+  </PropertyGroup>
+</Project>
