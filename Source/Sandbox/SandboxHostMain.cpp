@@ -301,6 +301,19 @@ LRESULT CALLBACK editorWindowProc (HWND window, UINT message, WPARAM wParam, LPA
         ShowWindow (window, SW_HIDE);
         return 0;
     }
+    if (message == WM_SIZE && wParam != SIZE_MINIMIZED)
+    {
+        // 窗口被拉伸（或插件请求改尺寸）后，必须把客户区尺寸同步给插件视图，
+        // 否则视图一直停留在创建时的大小，新增轨道会画到窗口外面。
+        auto* view = reinterpret_cast<Steinberg::IPlugView*> (
+            GetWindowLongPtrW (window, GWLP_USERDATA));
+        if (view != nullptr)
+        {
+            Steinberg::ViewRect size (0, 0, LOWORD (lParam), HIWORD (lParam));
+            view->onSize (&size);
+        }
+        return 0;
+    }
     return DefWindowProcW (window, message, wParam, lParam);
 }
 
@@ -482,10 +495,16 @@ int wmain (int argc, wchar_t** argv)
     EditorFrame editorFrame;
     editorFrame.onResize = [&editor] (Steinberg::ViewRect& size)
     {
-        if (editor.window != nullptr)
-            SetWindowPos (editor.window, nullptr, 0, 0,
-                          std::max (1, size.getWidth()), std::max (1, size.getHeight()),
-                          SWP_NOZORDER | SWP_NOACTIVATE);
+        if (editor.window == nullptr)
+            return;
+        // resizeView 给的是客户区尺寸，窗口还要加上标题栏和边框。
+        RECT frameRect { 0, 0, std::max (1, size.getWidth()), std::max (1, size.getHeight()) };
+        AdjustWindowRectEx (&frameRect,
+                            static_cast<DWORD> (GetWindowLongW (editor.window, GWL_STYLE)),
+                            FALSE, 0);
+        SetWindowPos (editor.window, nullptr, 0, 0,
+                      frameRect.right - frameRect.left, frameRect.bottom - frameRect.top,
+                      SWP_NOZORDER | SWP_NOACTIVATE);
     };
 
     enum class UiCommand : std::uint32_t
@@ -561,9 +580,18 @@ int wmain (int argc, wchar_t** argv)
             registered = true;
         }
 
+        // 插件报告不可缩放时去掉 WS_THICKFRAME / WS_MAXIMIZEBOX，边框无法拖动。
+        const DWORD frameStyle = view->canResize() == Steinberg::kResultTrue
+            ? WS_OVERLAPPEDWINDOW
+            : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+        RECT frameRect { 0, 0, width, height };
+        AdjustWindowRectEx (&frameRect, frameStyle, FALSE, 0);
+        const int frameWidth = frameRect.right - frameRect.left;
+        const int frameHeight = frameRect.bottom - frameRect.top;
+
         HWND window = CreateWindowExW (0, className, L"MiniMixer 沙箱插件编辑器",
-                                       WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                                       width + 16, height + 39, nullptr, nullptr,
+                                       frameStyle, CW_USEDEFAULT, CW_USEDEFAULT,
+                                       frameWidth, frameHeight, nullptr, nullptr,
                                        GetModuleHandleW (nullptr), nullptr);
         if (window == nullptr)
         {
@@ -571,16 +599,20 @@ int wmain (int argc, wchar_t** argv)
             view->release();
             return false;
         }
+        // WM_SIZE 里要用到视图指针，先把归属记到窗口上。
+        SetWindowLongPtrW (window, GWLP_USERDATA, reinterpret_cast<LONG_PTR> (view));
+        // 提前登记，attached 期间插件调用 resizeView 才能作用到窗口上。
+        editor.window = window;
 
         appendHostLog (L"attached 开始");
         if (view->attached (window, Steinberg::kPlatformTypeHWND) != Steinberg::kResultOk)
         {
             appendHostLog (L"插件视图 attached 失败");
             view->release();
+            editor.window = nullptr;
             DestroyWindow (window);
             return false;
         }
-        view->onSize (&rect);
         appendHostLog (L"attached 完成");
 
         // 编辑器以独立顶层窗口呈现，居中到主屏工作区并置前。
@@ -593,15 +625,19 @@ int wmain (int argc, wchar_t** argv)
             workArea.bottom = GetSystemMetrics (SM_CYSCREEN);
         }
 
-        const int windowWidth = width + 16;
-        const int windowHeight = height + 39;
+        const int windowWidth = frameWidth;
+        const int windowHeight = frameHeight;
         SetWindowPos (window, HWND_TOP,
                       workArea.left + ((workArea.right - workArea.left) - windowWidth) / 2,
                       workArea.top + ((workArea.bottom - workArea.top) - windowHeight) / 2,
                       windowWidth, windowHeight, SWP_SHOWWINDOW);
         SetForegroundWindow (window);
         UpdateWindow (window);
-        editor.window = window;
+        // 视图按窗口实际客户区布局（而不是创建时请求的尺寸）。
+        RECT clientRect {};
+        GetClientRect (window, &clientRect);
+        Steinberg::ViewRect clientSize (0, 0, clientRect.right, clientRect.bottom);
+        view->onSize (&clientSize);
         editor.view = view;
         appendHostLog (L"编辑器创建成功 " + std::to_wstring (width) + L"x"
                            + std::to_wstring (height) + L" hwnd="

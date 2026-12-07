@@ -325,9 +325,14 @@ public:
             child->getSize (&size);
         const auto width = std::max (80, size.right - size.left);
         const auto height = std::max (60, size.bottom - size.top);
+        // 插件报告不可缩放时去掉 WS_THICKFRAME / WS_MAXIMIZEBOX，边框无法拖动。
+        const bool resizable = child == nullptr || child->canResize() == Steinberg::kResultTrue;
+        frameStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        if (resizable)
+            frameStyle |= WS_THICKFRAME | WS_MAXIMIZEBOX;
         RECT initial { 0, 0, width, height };
-        AdjustWindowRect (&initial, WS_OVERLAPPEDWINDOW, FALSE);
-        hwnd = CreateWindowExW (0, className, title.c_str(), WS_OVERLAPPEDWINDOW,
+        AdjustWindowRect (&initial, frameStyle, FALSE);
+        hwnd = CreateWindowExW (0, className, title.c_str(), frameStyle,
                                 CW_USEDEFAULT, CW_USEDEFAULT,
                                 initial.right - initial.left, initial.bottom - initial.top,
                                 owner.window, nullptr, GetModuleHandleW (nullptr), this);
@@ -388,7 +393,7 @@ public:
         const auto width = std::max (80, newSize->right - newSize->left);
         const auto height = std::max (60, newSize->bottom - newSize->top);
         RECT adjusted { 0, 0, width, height };
-        AdjustWindowRect (&adjusted, WS_OVERLAPPEDWINDOW, FALSE);
+        AdjustWindowRect (&adjusted, frameStyle, FALSE);
         SetWindowPos (hwnd, nullptr, 0, 0, adjusted.right - adjusted.left,
                       adjusted.bottom - adjusted.top, SWP_NOMOVE | SWP_NOZORDER);
         child->onSize (newSize);
@@ -410,6 +415,7 @@ private:
     std::pair<int, int> key;
     Steinberg::IPlugView* child = nullptr;
     bool childAttached = false;
+    DWORD frameStyle = WS_OVERLAPPEDWINDOW;
     HWND hwnd = nullptr;
 
     static LRESULT CALLBACK windowProc (HWND hwndValue, UINT message, WPARAM wParam, LPARAM lParam)

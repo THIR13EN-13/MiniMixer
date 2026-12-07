@@ -326,6 +326,36 @@ if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
 endif()
 
 # ==============================================================================
+# 3.2 独立 SpatialMixer VST3（8 通道 + 双耳渲染，内部宿主 VST3 子插件）
+#     对外仍是 2 进 2 出，内部把立体声上混到 8 条虚拟音箱通道，
+#     每条通道可串联 VST3 子插件，最后经双耳渲染输出给耳机。
+# ==============================================================================
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    minimixer_add_native_vst3(SpatialMixerVST3 "SpatialMixer"
+        Source/Plugin/SpatialMixer/Native/BinauralDecoder.h
+        Source/Plugin/SpatialMixer/Native/SpatialMixerNative.cpp
+        Source/Plugin/SpatialMixer/Native/SpatialMixerNative.h
+        Source/Plugin/SpatialMixer/Native/SpatialMixerView.cpp
+        Source/Plugin/SpatialMixer/Native/SpatialMixerView.h
+        Source/Plugin/MiniMixer/Native/NativeVST3.cpp
+        Source/Plugin/MiniMixer/Native/NativeVST3.h
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module.cpp"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module.h"
+        "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/module_win32.cpp")
+
+    target_compile_definitions(SpatialMixerVST3 PRIVATE
+        MINIMIXER_VERSION_MAJOR=${MINIMIXER_VERSION_MAJOR}
+        MINIMIXER_VERSION_MINOR=${MINIMIXER_VERSION_MINOR}
+        MINIMIXER_VERSION_PATCH=${MINIMIXER_VERSION_PATCH}
+        MINIMIXER_DISPLAY_VERSION="${MINIMIXER_DISPLAY_VERSION}")
+    target_link_libraries(SpatialMixerVST3 PRIVATE shell32)
+endif()
+
+# ==============================================================================
 # 3.5 沙箱原型：独立进程托管插件 + 共享内存音频通道
 #     仅用于验证「插件崩溃不影响主程序」与跨进程实时性，
 #     不链接进 MiniMixer，也不随主程序发布。
