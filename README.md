@@ -7,7 +7,7 @@ MiniMixer 不是 DAW，也不是完整宿主，它只做混音台该做的事：
 > A lightweight, always-on real-time audio mixer for Windows, built with JUCE + C++17.
 > VST3 plugin chain, ASIO low-latency I/O and virtual audio cable routing.
 
-- 当前版本：0.1.2（早期开发阶段，接口与行为仍可能变化）
+- 当前版本：0.1.3（早期开发阶段，接口与行为仍可能变化）
 - 平台：Windows 10 / 11 x64
 
 ## 功能
