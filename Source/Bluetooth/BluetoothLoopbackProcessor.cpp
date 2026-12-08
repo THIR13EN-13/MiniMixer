@@ -23,11 +23,113 @@ namespace minimixer
 //==============================================================================
 #if JUCE_WINDOWS
 
+namespace
+{
+
+/** 读取端点属性字符串。 */
+juce::String queryEndpointProperty (IMMDevice* device, REFPROPERTYKEY key)
+{
+    if (device == nullptr)
+        return {};
+
+    IPropertyStore* store = nullptr;
+    juce::String result;
+
+    if (SUCCEEDED (device->OpenPropertyStore (STGM_READ, &store)) && store != nullptr)
+    {
+        PROPVARIANT value;
+        PropVariantInit (&value);
+
+        if (SUCCEEDED (store->GetValue (key, &value))
+            && value.vt == VT_LPWSTR && value.pwszVal != nullptr)
+            result = juce::String (value.pwszVal);
+
+        PropVariantClear (&value);
+        store->Release();
+    }
+
+    return result;
+}
+
+/** 端点是否属于蓝牙设备（A2DP 主设备或免提设备）。
+
+    以设备枚举名（BTHENUM / BTHHFENUM）为准，名称匹配只作为兜底，
+    避免把 USB / HDMI 等普通端点误判成蓝牙端点。
+*/
+bool isBluetoothEndpoint (IMMDevice* device)
+{
+    const auto enumeratorName = queryEndpointProperty (device, PKEY_Device_EnumeratorName);
+
+    if (enumeratorName.containsIgnoreCase ("BTH"))
+        return true;
+
+    const auto friendly = queryEndpointProperty (device, PKEY_Device_FriendlyName);
+
+    return friendly.containsIgnoreCase ("Bluetooth")
+        || friendly.containsIgnoreCase ("A2DP")
+        || friendly.containsIgnoreCase ("Hands-Free")
+        || friendly.containsIgnoreCase ("免提")
+        || friendly.containsIgnoreCase ("蓝牙");
+}
+
+/** 枚举指定方向上的端点，返回第一个蓝牙端点（优先匹配设备名、再优先活动状态）。 */
+Microsoft::WRL::ComPtr<IMMDevice> findBluetoothEndpoint (IMMDeviceEnumerator* enumerator,
+                                                         EDataFlow flow,
+                                                         const juce::String& deviceNameHint)
+{
+    Microsoft::WRL::ComPtr<IMMDevice> fallback;
+    Microsoft::WRL::ComPtr<IMMDevice> matched;
+    IMMDeviceCollection* collection = nullptr;
+
+    if (enumerator == nullptr
+        || FAILED (enumerator->EnumAudioEndpoints (flow, 0xF /*DEVICE_STATE_ALL*/, &collection))
+        || collection == nullptr)
+        return fallback;
+
+    UINT count = 0;
+    collection->GetCount (&count);
+
+    for (UINT index = 0; index < count; ++index)
+    {
+        Microsoft::WRL::ComPtr<IMMDevice> candidate;
+        if (FAILED (collection->Item (index, candidate.GetAddressOf())) || candidate == nullptr)
+            continue;
+
+        if (! isBluetoothEndpoint (candidate.Get()))
+            continue;
+
+        DWORD state = 0;
+        const bool isActive = SUCCEEDED (candidate->GetState (&state))
+                              && state == DEVICE_STATE_ACTIVE;
+        const bool nameMatches = deviceNameHint.isNotEmpty()
+                                 && queryEndpointProperty (candidate.Get(),
+                                                           PKEY_Device_FriendlyName)
+                                        .containsIgnoreCase (deviceNameHint);
+
+        if (nameMatches && (isActive || matched == nullptr))
+            matched = candidate;
+
+        if (isActive && nameMatches)
+            break;
+
+        if (isActive && fallback == nullptr)
+            fallback = candidate;
+    }
+
+    collection->Release();
+
+    return matched != nullptr ? matched : fallback;
+}
+
+} // anonymous namespace
+
 class BluetoothLoopbackProcessor::CaptureThread  : public juce::Thread
 {
 public:
-    CaptureThread (BluetoothLoopbackProcessor& parent, const juce::String& endpointId)
-        : juce::Thread ("BT Loopback"), parent (parent), endpointId (endpointId.toStdString())
+    CaptureThread (BluetoothLoopbackProcessor& parent, const juce::String& endpointId,
+                   const juce::String& deviceNameHint)
+        : juce::Thread ("BT Loopback"), parent (parent),
+          endpointId (endpointId.toStdString()), deviceName (deviceNameHint)
     {
     }
 
@@ -50,127 +152,68 @@ public:
         if (enumerator == nullptr)
             goto cleanup;
 
-        // 策略：
-        // 1. 显式 endpointId → 直接用
-        // 2. 否则 → 遍历所有蓝牙 capture 端点，循环重试 Activate（直到手机开始播放）
-        //    如果全都不行 → fallback loopback render
-
+        // 选源策略（避免把系统默认设备上其它程序的声音当成蓝牙输入）：
+        // 1. 显式 endpointId → 直接使用；
+        // 2. 蓝牙渲染端点 → loopback（A2DP 接收到的音频由系统播放到这里）；
+        // 3. 蓝牙采集端点（免提麦克风）→ 直接采集；
+        // 4. 最后才考虑系统默认输出，且仅当它本身就是蓝牙端点。
         bool useLoopback = false;
-        bool isBtCaptureDirect = false;
 
-        if (! endpointId.empty())
+        const int maxAttempts = endpointId.empty() ? 300 : 1; // 端点未出现时最多等待约 60 秒
+
+        for (int attempt = 0; attempt < maxAttempts && ! threadShouldExit(); ++attempt)
         {
-            std::wstring wId;
-            wId.reserve (endpointId.size());
-            for (char ch : endpointId) wId += (wchar_t) ch;
-            hr = enumerator->GetDevice (const_cast<LPWSTR> (wId.c_str()), &device);
-        }
-        else
-        {
-            // Step 1: 枚举所有 capture 端点，找蓝牙的，存起来
-            IMMDeviceCollection* pColl = nullptr;
-            hr = enumerator->EnumAudioEndpoints (eCapture, 0xF /*DEVICE_STATE_ALL*/, &pColl);
-            struct BtEntry { IMMDevice* dev; std::string name; };
-            std::vector<BtEntry> btDevices;
-
-            if (SUCCEEDED (hr) && pColl)
+            if (! endpointId.empty())
             {
-                UINT count = 0;
-                pColl->GetCount (&count);
-                for (UINT i = 0; i < count; ++i)
-                {
-                    IMMDevice* pDev = nullptr;
-                    if (FAILED (pColl->Item (i, &pDev)) || !pDev) continue;
-
-                    std::string friendly;
-                    IPropertyStore* pStore = nullptr;
-                    if (SUCCEEDED (pDev->OpenPropertyStore (STGM_READ, &pStore)) && pStore)
-                    {
-                        PROPVARIANT var; PropVariantInit (&var);
-                        if (SUCCEEDED (pStore->GetValue (PKEY_Device_FriendlyName, &var)))
-                        {
-                            if (var.vt == VT_LPWSTR && var.pwszVal)
-                            {
-                                std::wstring w (var.pwszVal);
-                                for (wchar_t wc : w) friendly += (char) wc;
-                            }
-                        }
-                        PropVariantClear (&var);
-                        pStore->Release();
-                    }
-
-                    bool isBt = friendly.find ("A2DP") != std::string::npos
-                              || friendly.find ("SNK") != std::string::npos
-                              || friendly.find ("蓝牙") != std::string::npos;
-
-                    if (isBt)
-                    {
-                        char buf[512];
-                        sprintf (buf, "Found BT capture: %s", friendly.c_str());
-                        btDevices.push_back ({ pDev, friendly });
-                    }
-                    else
-                    {
-                        pDev->Release();
-                    }
-                }
-                pColl->Release();
-            }
-
-            if (! btDevices.empty())
-            {
-
-                int retry = 0;
-                bool activateOk = false;
-                const int maxRetries = 60 * 5; // 60 秒超时（200ms × 5 = 1 秒 × 60）
-
-                while (! threadShouldExit() && ! activateOk && retry < maxRetries)
-                {
-                    for (auto& entry : btDevices)
-                    {
-                        // ComPtr 赋值会自动 AddRef，不用手动 Release
-                        IAudioClient* pAC = nullptr;
-                        HRESULT hrAct = entry.dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**) &pAC);
-                        if (SUCCEEDED (hrAct) && pAC)
-                        {
-                            device = entry.dev;
-                            audioClient = pAC;    // ComPtr 自动接管 pAC 的引用
-                            activateOk = true;
-                            isBtCaptureDirect = true;
-                            break;
-                        }
-                    }   // for entry in btDevices
-
-                    if (! activateOk)
-                    {
-                        retry++;
-                        juce::Thread::sleep (200);
-                    }
-                }   // while
-
-                // btDevices 存的是裸指针（来自 EnumAudioEndpoints Item），需要手动 Release
-                // 但 activateOk 时 entry.dev 已经被 ComPtr device 接管（AddRef 过），不能再 Release
-                for (auto& entry : btDevices)
-                {
-                    if (! activateOk || entry.dev != device.Get())
-                        entry.dev->Release();
-                }
-
-                if (! activateOk)
-                {
-                    if (threadShouldExit()) goto cleanup;
-                    // 超时：fallback loopback
-                    useLoopback = true;
-                    isBtCaptureDirect = false;
-                    hr = enumerator->GetDefaultAudioEndpoint (eRender, eConsole, &device);
-                }
+                std::wstring wId;
+                wId.reserve (endpointId.size());
+                for (char ch : endpointId) wId += (wchar_t) ch;
+                enumerator->GetDevice (const_cast<LPWSTR> (wId.c_str()), &device);
             }
             else
             {
-                // Step 2: fallback loopback
-                useLoopback = true;
-                hr = enumerator->GetDefaultAudioEndpoint (eRender, eConsole, &device);
+                auto btRender = findBluetoothEndpoint (enumerator.Get(), eRender, deviceName);
+
+                if (btRender != nullptr)
+                {
+                    device = btRender;
+                    useLoopback = true;
+                }
+                else
+                {
+                    auto btCapture = findBluetoothEndpoint (enumerator.Get(), eCapture, deviceName);
+
+                    if (btCapture != nullptr)
+                    {
+                        device = btCapture;
+                    }
+                    else
+                    {
+                        // 只有默认输出本身就是蓝牙设备时才 loopback 它，
+                        // 否则抓到的是系统默认设备的全部声音，不是蓝牙输入。
+                        Microsoft::WRL::ComPtr<IMMDevice> defaultRender;
+
+                        if (SUCCEEDED (enumerator->GetDefaultAudioEndpoint (eRender, eConsole,
+                                                                            defaultRender.GetAddressOf()))
+                            && defaultRender != nullptr && isBluetoothEndpoint (defaultRender.Get()))
+                        {
+                            device = defaultRender;
+                            useLoopback = true;
+                        }
+                    }
+                }
             }
+
+            if (device != nullptr)
+                break;
+
+            juce::Thread::sleep (200);
+        }
+
+        if (device == nullptr)
+        {
+            juce::Logger::writeToLog ("蓝牙输入：未找到可用的蓝牙音频端点，已停止采集（不会回退到系统默认设备）");
+            goto cleanup;
         }
 
 
@@ -196,24 +239,10 @@ public:
         hr = audioClient->GetMixFormat (&mixFormat);
         if (FAILED (hr) || mixFormat == nullptr)
             goto cleanup;
-        {
-            char buf[256];
-            sprintf (buf, "Endpoint native: %dch %dHz", mixFormat->nChannels, mixFormat->nSamplesPerSec);
-        }
 
         parent.captureSampleRate = (double) mixFormat->nSamplesPerSec;
         parent.captureNumChannels = mixFormat->nChannels;
 
-        // 确认 graph 采样率
-        {
-            char buf[256];
-            sprintf (buf, "Graph sr=%.0f → will SRC inside CaptureThread", parent.graphSampleRate);
-        }
-
-        // 重新 GetMixFormat（刚才释放了），Initialize 用原生格式
-        hr = audioClient->GetMixFormat (&mixFormat);
-
-        REFERENCE_TIME hnsBufferDuration = 0;
         DWORD streamFlags = useLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
         hr = audioClient->Initialize (
             AUDCLNT_SHAREMODE_SHARED,
@@ -223,11 +252,6 @@ public:
             mixFormat,
             nullptr);
 
-        {
-            char buf[256];
-            sprintf (buf, "Initialize %s %s", useLoopback ? "(LOOPBACK)" : "(DIRECT capture)",
-                     SUCCEEDED (hr) ? "ok" : "FAILED");
-        }
         if (FAILED (hr)) goto cleanup;
 
         hr = audioClient->GetService (__uuidof (IAudioCaptureClient), (void**) &captureClient);
@@ -235,19 +259,14 @@ public:
         parent.capturing = true;
         hr = audioClient->Start();
 
-        int packetCount = 0;
-
         // SRC：44100 → 48000，输入驱动的线性插值
         const double captureSr = parent.captureSampleRate.load();
         const double graphSr = parent.graphSampleRate;
         const bool needSrc = (captureSr > 0.0 && graphSr > 0.0 && std::abs (captureSr - graphSr) > 1.0);
         const double srcRatio = needSrc ? (graphSr / captureSr) : 1.0;
 
-        {
-            char buf[256];
-            sprintf (buf, "SRC: capture=%.0f graph=%.0f need=%d ratio=%.4f",
-                     captureSr, graphSr, needSrc, srcRatio);
-        }
+        // 端点原生通道数（免提麦克风常见为单声道），一律转成 FIFO 需要的立体声。
+        const int captureChannels = juce::jmax (1, parent.captureNumChannels.load());
 
         // 预分配 buffer（避免主循环内高频 resize 导致内存碎片/崩溃）
         const int maxExpectedFrames = 2048;
@@ -279,12 +298,6 @@ public:
                     const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
                     const float* captureData = reinterpret_cast<const float*> (data);
 
-                    if (packetCount < 3)
-                    {
-                        char buf[256];
-                        sprintf (buf, "packet #%d frames=%u silent=%d", packetCount, numFramesAvailable, silent);
-                    }
-
                     if (! silent)
                     {
                         if (needSrc && srcRatio != 1.0)
@@ -301,20 +314,43 @@ public:
                                 const int idx1 = juce::jmin (idx0 + 1, (int) numFramesAvailable - 1);
                                 const double frac = inputPos - (double) idx0;
 
-                                const float s0L = captureData[idx0 * 2 + 0];
-                                const float s0R = captureData[idx0 * 2 + 1];
-                                const float s1L = captureData[idx1 * 2 + 0];
-                                const float s1R = captureData[idx1 * 2 + 1];
+                                for (int channel = 0; channel < 2; ++channel)
+                                {
+                                    const int sourceChannel = captureChannels == 1
+                                                                  ? 0
+                                                                  : juce::jmin (channel, captureChannels - 1);
+                                    const float s0 = captureData[idx0 * captureChannels + sourceChannel];
+                                    const float s1 = captureData[idx1 * captureChannels + sourceChannel];
 
-                                interleavedBuf[j * 2 + 0] = (float) ((1.0 - frac) * s0L + frac * s1L);
-                                interleavedBuf[j * 2 + 1] = (float) ((1.0 - frac) * s0R + frac * s1R);
+                                    interleavedBuf[j * 2 + channel] = (float) ((1.0 - frac) * s0 + frac * s1);
+                                }
                             }
 
                             parent.writeToFifo (interleavedBuf.data(), outFrames, 2);
                         }
-                        else
+                        else if (captureChannels == 2)
                         {
                             parent.writeToFifo (captureData, numFramesAvailable, 2);
+                        }
+                        else
+                        {
+                            // 单声道或多声道端点：转换成 FIFO 需要的交错立体声。
+                            const int needed = (int) numFramesAvailable * 2;
+
+                            if ((int) interleavedBuf.size() < needed)
+                                interleavedBuf.resize ((size_t) needed, 0.0f);
+
+                            for (UINT frame = 0; frame < numFramesAvailable; ++frame)
+                            {
+                                const float left = captureData[frame * captureChannels];
+                                const float right = captureChannels > 1
+                                                        ? captureData[frame * captureChannels + 1]
+                                                        : left;
+                                interleavedBuf[frame * 2 + 0] = left;
+                                interleavedBuf[frame * 2 + 1] = right;
+                            }
+
+                            parent.writeToFifo (interleavedBuf.data(), (int) numFramesAvailable, 2);
                         }
                     }
                     else
@@ -326,8 +362,6 @@ public:
                             std::fill (zerosBuf.begin(), zerosBuf.begin() + numFramesAvailable * 2, 0.0f);
                         parent.writeToFifo (zerosBuf.data(), numFramesAvailable, 2);
                     }
-
-                    packetCount++;
                 }
 
                 if (numFramesAvailable > 0 && SUCCEEDED (hr))
@@ -369,6 +403,7 @@ public:
 private:
     BluetoothLoopbackProcessor& parent;
     std::string endpointId;
+    juce::String deviceName;
 
     // SRC buffer（预分配，避免高频 resize）
     std::vector<float> interleavedBuf;
@@ -520,7 +555,8 @@ void BluetoothLoopbackProcessor::processBlockInternal (juce::AudioBuffer<float>&
 }
 
 //==============================================================================
-bool BluetoothLoopbackProcessor::startCapture (const juce::String& endpointDeviceId)
+bool BluetoothLoopbackProcessor::startCapture (const juce::String& endpointDeviceId,
+                                               const juce::String& deviceNameHint)
 {
     if (capturing.load())
         return true;
@@ -536,7 +572,7 @@ bool BluetoothLoopbackProcessor::startCapture (const juce::String& endpointDevic
     if (captureThread != nullptr)
         captureThread->stopThread (2000);
 
-    captureThread = std::make_unique<CaptureThread> (*this, endpointDeviceId);
+    captureThread = std::make_unique<CaptureThread> (*this, endpointDeviceId, deviceNameHint);
     captureThread->startThread();
 
     // 给 COM 初始化 + WASAPI 启动一点时间

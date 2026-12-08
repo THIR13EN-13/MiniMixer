@@ -554,6 +554,7 @@ struct PluginInstance::Impl
     std::vector<Steinberg::Vst::AudioBusBuffers> outputBuses;
     int inputChannelCount = 2;    // 主输入总线实际使用的声道数（0/1/2）
     int outputChannelCount = 2;   // 主输出总线实际使用的声道数（1/2）
+    int sidechainBusIndex = -1;   // 侧链（辅助）输入总线索引；-1 表示插件不支持
     std::vector<float> monoInput; // 单声道插件的降混输入缓冲
     // 多数插件会读取 processContext（iZotope 等会直接解引用），必须提供有效对象。
     Steinberg::Vst::ProcessContext processContext {};
@@ -698,6 +699,33 @@ struct PluginInstance::Impl
         std::vector<Steinberg::Vst::SpeakerArrangement> outputs (static_cast<std::size_t> (outputCount),
                                                                   Steinberg::Vst::SpeakerArr::kEmpty);
 
+        // 侧链：识别第 2 条及之后的辅助输入总线（压缩器 / 门限的 Sidechain 输入）。
+        for (Steinberg::int32 bus = 1; bus < inputCount; ++bus)
+        {
+            Steinberg::Vst::BusInfo info {};
+            if (component->getBusInfo (Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, info) != kResultOk)
+                continue;
+
+            std::wstring busName;
+
+            if (info.name != nullptr)
+            {
+                for (int i = 0; i < 128 && info.name[i] != 0; ++i)
+                    busName.push_back (static_cast<wchar_t> (info.name[i]));
+            }
+
+            const auto lower = lowerCase (busName);
+
+            if (info.busType == Steinberg::Vst::kAux
+                || lower.find (L"side") != std::wstring::npos
+                || lower.find (L"aux") != std::wstring::npos
+                || lower.find (L"key") != std::wstring::npos)
+            {
+                sidechainBusIndex = bus;
+                break;
+            }
+        }
+
         // 依次尝试 立体声/立体声 → 单声道/立体声 → 立体声/单声道 → 单声道/单声道。
         // setBusArrangements 的返回值不可靠（WaveShell 等外壳会返回 kResultFalse
         // 但仍然应用布局），因此以 getBusArrangement 读回结果 + setActive 是否成功为准，
@@ -727,6 +755,9 @@ struct PluginInstance::Impl
             outputs[0] = candidate.output == 1 ? Steinberg::Vst::SpeakerArr::kMono
                                                : Steinberg::Vst::SpeakerArr::kStereo;
 
+            if (sidechainBusIndex > 0)
+                inputs[static_cast<std::size_t> (sidechainBusIndex)] = Steinberg::Vst::SpeakerArr::kStereo;
+
             // 部分插件在收到 nullptr 时会崩溃，空数组时传哑元指针。
             // 与 JUCE 的顺序保持一致：先 setupProcessing，再设置总线布局、激活总线。
             if (processor->setupProcessing (setup) != kResultOk)
@@ -751,11 +782,24 @@ struct PluginInstance::Impl
             }
 
             for (Steinberg::int32 bus = 0; bus < inputCount; ++bus)
-                component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus, bus == 0);
+                component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kInput, bus,
+                                        bus == 0 || bus == sidechainBusIndex);
             for (Steinberg::int32 bus = 0; bus < outputCount; ++bus)
                 component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kOutput, bus, bus == 0);
 
-            if (component->setActive (true) != kResultOk)
+            bool activated = component->setActive (true) == kResultOk;
+
+            // 部分插件不接受侧链总线：激活失败时退回只有主输入总线再试一次。
+            if (! activated && sidechainBusIndex > 0)
+            {
+                component->activateBus (Steinberg::Vst::kAudio, Steinberg::Vst::kInput,
+                                        sidechainBusIndex, false);
+                inputs[static_cast<std::size_t> (sidechainBusIndex)] = Steinberg::Vst::SpeakerArr::kEmpty;
+                sidechainBusIndex = -1;
+                activated = component->setActive (true) == kResultOk;
+            }
+
+            if (! activated)
             {
                 component->setActive (false);
                 continue;
@@ -895,6 +939,17 @@ const PluginDescription& PluginInstance::description() const { return impl->desc
 bool PluginInstance::process (const float* const* inputs, float* const* outputs,
                               Steinberg::int32 numSamples)
 {
+    return process (inputs, nullptr, outputs, numSamples);
+}
+
+bool PluginInstance::hasSidechainBus() const
+{
+    return impl != nullptr && impl->sidechainBusIndex > 0;
+}
+
+bool PluginInstance::process (const float* const* inputs, const float* const* sidechainInputs,
+                              float* const* outputs, Steinberg::int32 numSamples)
+{
     if (impl == nullptr || ! impl->processing || outputs == nullptr || numSamples <= 0)
         return false;
     std::fill (outputs[0], outputs[0] + numSamples, 0.0f);
@@ -927,12 +982,33 @@ bool PluginInstance::process (const float* const* inputs, float* const* outputs,
         }
     }
 
+    float* sidechainChannels[2] = { nullptr, nullptr };
+
+    if (impl->sidechainBusIndex > 0 && sidechainInputs != nullptr && sidechainInputs[0] != nullptr)
+    {
+        sidechainChannels[0] = const_cast<float*> (sidechainInputs[0]);
+        sidechainChannels[1] = sidechainInputs[1] != nullptr
+                                   ? const_cast<float*> (sidechainInputs[1])
+                                   : const_cast<float*> (sidechainInputs[0]);
+    }
+
     for (std::size_t index = 0; index < impl->inputBuses.size(); ++index)
     {
         auto& bus = impl->inputBuses[index];
-        bus.numChannels = index == 0 && inputs != nullptr ? impl->inputChannelCount : 0;
         bus.silenceFlags = 0;
-        bus.channelBuffers32 = index == 0 && inputs != nullptr ? inputChannels : nullptr;
+        bus.channelBuffers32 = nullptr;
+        bus.numChannels = 0;
+
+        if (index == 0 && inputs != nullptr)
+        {
+            bus.numChannels = impl->inputChannelCount;
+            bus.channelBuffers32 = inputChannels;
+        }
+        else if (static_cast<int> (index) == impl->sidechainBusIndex && sidechainChannels[0] != nullptr)
+        {
+            bus.numChannels = 2;
+            bus.channelBuffers32 = sidechainChannels;
+        }
     }
     float* outputChannels[2] = { outputs[0], outputs[1] };
     for (std::size_t index = 0; index < impl->outputBuses.size(); ++index)

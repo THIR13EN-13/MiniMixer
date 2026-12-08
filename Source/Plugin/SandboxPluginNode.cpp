@@ -94,8 +94,10 @@ bool convertLegacyVst3State (const void* data, int sizeInBytes, std::vector<std:
 //==============================================================================
 SandboxPluginNode::SandboxPluginNode (const juce::PluginDescription& description)
     : PluginNode (juce::AudioProcessor::BusesProperties()
-                      .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
-                      .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+                      .withInput  ("Input",     juce::AudioChannelSet::stereo(), true)
+                      // 第 2 条输入总线为侧链，与进程内节点保持一致
+                      .withInput  ("Sidechain", juce::AudioChannelSet::stereo(), true)
+                      .withOutput ("Output",    juce::AudioChannelSet::stereo(), true)),
       pluginDescription (description),
       pluginName (description.name),
       aliveToken (std::make_shared<bool> (true))
@@ -350,8 +352,17 @@ void SandboxPluginNode::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     const float* inputs[2] = { channels[0], channels[1] };
     float* outputs[2] = { channels[0], channels[1] };
 
+    // 侧链来自插件节点的第 2 条输入总线（通道 2/3），由音频图在配置侧链时连接。
+    const float* sidechain[2] = { nullptr, nullptr };
+
+    if (numChannels >= 4)
+    {
+        sidechain[0] = buffer.getReadPointer (2);
+        sidechain[1] = buffer.getReadPointer (3);
+    }
+
     // 超时 / 崩溃 / 重启期间客户端会把静音写进 outputs，音频线程不会阻塞。
-    const bool processed = client.process (inputs, outputs, numSamples);
+    const bool processed = client.process (inputs, sidechain, outputs, numSamples);
 
     if (numChannels == 1)
         buffer.copyFrom (0, 0, monoBuffer, 0, 0, numSamples);
@@ -519,8 +530,24 @@ void SandboxPluginNode::setStateInformation (const void* data, int sizeInBytes)
 //==============================================================================
 bool SandboxPluginNode::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-           && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    if (layouts.getMainInputChannelSet()  != juce::AudioChannelSet::stereo())
+        return false;
+
+    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+        return false;
+
+    // 第 2 条输入总线为侧链：允许启用（立体声）或禁用
+    const auto& inputBuses = layouts.inputBuses;
+
+    if (inputBuses.size() > 1)
+    {
+        const auto& sidechain = inputBuses.getReference (1);
+
+        if (! sidechain.isDisabled() && sidechain != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
+    return true;
 }
 
 } // namespace minimixer

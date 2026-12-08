@@ -31,7 +31,10 @@ public:
     ~BluetoothLoopbackProcessor() override;
 
     //==============================================================================
-    bool startCapture (const juce::String& endpointDeviceId = {});
+    /** 启动采集。endpointDeviceId 为空时自动选择蓝牙端点；
+        deviceNameHint 用于在已配对的多台蓝牙设备中优先匹配目标设备。 */
+    bool startCapture (const juce::String& endpointDeviceId = {},
+                       const juce::String& deviceNameHint = {});
     void stopCapture();
     bool isCapturing() const { return capturing.load(); }
     bool isFifoReady() const { return fifo != nullptr && ringBuffer != nullptr; }

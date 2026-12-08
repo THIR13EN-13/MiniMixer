@@ -47,6 +47,11 @@ public:
 
     const PluginDescription& description() const;
     bool process (const float* const* inputs, float* const* outputs, Steinberg::int32 numSamples);
+    /** 带侧链输入的版本：sidechainInputs 为 2 通道，插件没有侧链总线时忽略。 */
+    bool process (const float* const* inputs, const float* const* sidechainInputs,
+                  float* const* outputs, Steinberg::int32 numSamples);
+    /** 插件是否提供可用的侧链（辅助）输入总线。 */
+    bool hasSidechainBus() const;
     int parameterCount() const;
     /** 插件上报的处理延迟（采样）。 */
     int latencySamples() const;

@@ -1356,11 +1356,11 @@ void MainComponent::mouseDown (const juce::MouseEvent& event)
             setActiveTrack (strip->getTrackIndex());
     }
 
-    // 按住轨道名可拖动排序（双击仍是就地改名）；锁定时禁止拖动
+    // 按住轨道名或轨道条空白处可拖动排序（双击轨道名仍是就地改名）；锁定时禁止拖动
     if (! settingsLocked
         && ! event.mods.isPopupMenu()
         && comp != nullptr
-        && comp->getComponentID() == "TrackNameLabel")
+        && (comp->getComponentID() == "TrackNameLabel" || comp == strip))
     {
         for (auto* c = comp; c != nullptr; c = c->getParentComponent())
         {
@@ -1373,15 +1373,20 @@ void MainComponent::mouseDown (const juce::MouseEvent& event)
                     trackDragActive = false;
                     trackDragStartScreen = event.getScreenPosition();
 
-                    if (event.getNumberOfClicks() > 1)
+                    // 只有单击轨道名才进入“稍后弹颜色选择器”的待发状态；点轨道条空白处
+                    // 仅用于选中 / 拖动排序，不应触发颜色选择器，否则每次选中轨道都会弹出色盘。
+                    if (comp->getComponentID() == "TrackNameLabel")
                     {
-                        pendingColourTrackIndex = -1;
-                    }
-                    else
-                    {
-                        pendingColourTrackIndex = s->getTrackIndex();
-                        colourSelectorOpenTimeMs = juce::Time::getMillisecondCounter()
-                                                   + static_cast<juce::uint32> (juce::MouseEvent::getDoubleClickTimeout());
+                        if (event.getNumberOfClicks() > 1)
+                        {
+                            pendingColourTrackIndex = -1;
+                        }
+                        else
+                        {
+                            pendingColourTrackIndex = s->getTrackIndex();
+                            colourSelectorOpenTimeMs = juce::Time::getMillisecondCounter()
+                                                       + static_cast<juce::uint32> (juce::MouseEvent::getDoubleClickTimeout());
+                        }
                     }
                 }
 
@@ -1844,7 +1849,10 @@ void MainComponent::bluetoothErrorOccurred (const juce::String& message)
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    // 正在拖动排序（已产生位移）时不要弹出颜色选择器，否则会打断拖动；
+    // 仅按下未移动的“长按”仍应允许弹出色盘。
     if (pendingColourTrackIndex >= 0
+        && ! trackDragActive
         && juce::Time::getMillisecondCounter() >= colourSelectorOpenTimeMs)
     {
         const int trackIndex = pendingColourTrackIndex;
@@ -5940,7 +5948,27 @@ void MainComponent::startBluetoothLoopbackIfNeeded()
     if (bluetoothLoopbackProcessor->isCapturing())
         return;
 
-    bluetoothLoopbackProcessor->startCapture ();
+    // 取当前蓝牙轨使用的设备名，便于在多台已配对设备中选到正确的端点。
+    juce::String deviceName;
+
+    for (const auto& track : tracks)
+    {
+        if (track == nullptr || ! track->useBluetoothInput || track->bluetoothDeviceId.isEmpty())
+            continue;
+
+        for (const auto& device : bluetoothManager.getPairedDevices())
+        {
+            if (device.id == track->bluetoothDeviceId)
+            {
+                deviceName = device.name;
+                break;
+            }
+        }
+
+        break;
+    }
+
+    bluetoothLoopbackProcessor->startCapture ({}, deviceName);
 }
 
 void MainComponent::stopBluetoothLoopbackIfUnused()
@@ -6870,9 +6898,21 @@ void MainComponent::applyShortcutDefaultBypass (int trackIndex, int slotIndex, b
 //==============================================================================
 void MainComponent::applyShortcutDefaults()
 {
+    auto& shortcutSettings = AppSettings::getInstance().getShortcutSettings();
+
     for (int t = 0; t < static_cast<int> (tracks.size()); ++t)
+    {
         for (int i = 0; i < maxNumPluginSlots; ++i)
+        {
+            // 只有真正绑定了快捷键的槽位才有“默认旁通态”需要应用；未绑定快捷键的
+            // 槽位保持用户手动 / 预设恢复的旁通状态。否则每次在设置页应用快捷键，
+            // 都会把那些没设快捷键、但被手动旁通的插件强制打开。
+            if (! shortcutSettings.getSlotShortcut (t, i).isAssigned())
+                continue;
+
             applyShortcutDefaultBypass (t, i, false);
+        }
+    }
 }
 
 //==============================================================================

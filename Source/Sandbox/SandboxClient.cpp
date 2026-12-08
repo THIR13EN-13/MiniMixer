@@ -359,6 +359,12 @@ void SandboxClient::mute (float* const* output, int numSamples) const
 
 bool SandboxClient::process (const float* const* input, float* const* output, int numSamples)
 {
+    return process (input, nullptr, output, numSamples);
+}
+
+bool SandboxClient::process (const float* const* input, const float* const* sidechainInput,
+                             float* const* output, int numSamples)
+{
     if (numSamples <= 0 || output == nullptr)
         return false;
 
@@ -403,6 +409,17 @@ bool SandboxClient::process (const float* const* input, float* const* output, in
                          sizeof (float) * static_cast<std::size_t> (numSamples));
         else
             std::memset (slot.input[channel], 0,
+                         sizeof (float) * static_cast<std::size_t> (numSamples));
+    }
+
+    for (int channel = 0; channel < kSidechainChannelCount; ++channel)
+    {
+        const float* source = sidechainInput != nullptr ? sidechainInput[channel] : nullptr;
+        if (source != nullptr)
+            std::memcpy (slot.sidechain[channel], source,
+                         sizeof (float) * static_cast<std::size_t> (numSamples));
+        else
+            std::memset (slot.sidechain[channel], 0,
                          sizeof (float) * static_cast<std::size_t> (numSamples));
     }
     slot.numSamples.store (static_cast<std::uint32_t> (numSamples), std::memory_order_relaxed);
@@ -819,6 +836,12 @@ int SandboxClient::pluginLatencySamples() const
     return header != nullptr
         ? static_cast<int> (header->pluginLatencySamples.load (std::memory_order_relaxed))
         : 0;
+}
+
+bool SandboxClient::pluginHasSidechainBus() const
+{
+    return header != nullptr
+           && header->pluginHasSidechain.load (std::memory_order_relaxed) != 0;
 }
 
 bool SandboxClient::terminateHost() const

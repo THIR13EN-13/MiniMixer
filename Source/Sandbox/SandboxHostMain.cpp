@@ -61,6 +61,7 @@ using minimixer::sandbox::ControlBlock;
 using minimixer::sandbox::ControlCommand;
 using minimixer::sandbox::ControlStatus;
 using minimixer::sandbox::kChannelCount;
+using minimixer::sandbox::kSidechainChannelCount;
 using minimixer::sandbox::kMagic;
 using minimixer::sandbox::kMaxErrorBytes;
 using minimixer::sandbox::kMaxStateBytes;
@@ -459,6 +460,7 @@ int wmain (int argc, wchar_t** argv)
     }
 
     header->pluginLatencySamples.store (plugin->latencySamples(), std::memory_order_relaxed);
+    header->pluginHasSidechain.store (plugin->hasSidechainBus() ? 1u : 0u, std::memory_order_relaxed);
 
     // ---- 就绪 ---------------------------------------------------------------
     header->hostPid.store (GetCurrentProcessId(), std::memory_order_release);
@@ -842,6 +844,10 @@ int wmain (int argc, wchar_t** argv)
     for (int channel = 0; channel < kChannelCount; ++channel)
         inputCopy[channel].assign (static_cast<std::size_t> (maximumBlockSize), 0.0f);
 
+    std::vector<float> sidechainCopy[kSidechainChannelCount];
+    for (int channel = 0; channel < kSidechainChannelCount; ++channel)
+        sidechainCopy[channel].assign (static_cast<std::size_t> (maximumBlockSize), 0.0f);
+
     // 音频处理放到独立线程，主线程专门负责消息泵与插件窗口。
     auto audioLoop = [&]()
     {
@@ -916,13 +922,18 @@ int wmain (int argc, wchar_t** argv)
             std::memcpy (inputCopy[channel].data(), slot.input[channel],
                          sizeof (float) * static_cast<std::size_t> (numSamples));
 
+        for (int channel = 0; channel < kSidechainChannelCount; ++channel)
+            std::memcpy (sidechainCopy[channel].data(), slot.sidechain[channel],
+                         sizeof (float) * static_cast<std::size_t> (numSamples));
+
         const float* inputs[2] = { inputCopy[0].data(), inputCopy[1].data() };
+        const float* sidechainInputs[2] = { sidechainCopy[0].data(), sidechainCopy[1].data() };
         float* outputs[2] = { slot.output[0], slot.output[1] };
 
         LARGE_INTEGER start {};
         LARGE_INTEGER finish {};
         QueryPerformanceCounter (&start);
-        const bool processed = plugin->process (inputs, outputs, numSamples);
+        const bool processed = plugin->process (inputs, sidechainInputs, outputs, numSamples);
         QueryPerformanceCounter (&finish);
 
         if (! processed)

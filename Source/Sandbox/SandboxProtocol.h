@@ -28,9 +28,10 @@ namespace sandbox
 {
 
 constexpr std::uint32_t kMagic = 0x424D534Du; // 'MSMB'
-constexpr std::uint32_t kProtocolVersion = 5; // v5：移除槽内未使用的参数队列
+constexpr std::uint32_t kProtocolVersion = 6; // v6：新增侧链输入通道
 
 constexpr int kChannelCount = 2;
+constexpr int kSidechainChannelCount = 2;
 constexpr int kMaxBlockSize = 2048;
 constexpr int kSlotCount = 2;               // 双槽乒乓
 constexpr int kMaxErrorBytes = 1024;
@@ -92,6 +93,8 @@ struct alignas (64) AudioSlot
     // 输入与输出分开存放：插件 process 需要独立的输入 / 输出缓冲。
     // 处理完由客户端一次 memcpy 拷回，实时线程内零分配。
     float input[kChannelCount][kMaxBlockSize];
+    /** 侧链输入（插件第 2 条输入总线）；插件不支持时客户端写零。 */
+    float sidechain[kSidechainChannelCount][kMaxBlockSize];
     float output[kChannelCount][kMaxBlockSize];
 };
 
@@ -110,6 +113,7 @@ struct alignas (64) SharedHeader
     std::atomic<std::uint64_t> processCount { 0 };  // 宿主累计处理块数
     std::atomic<std::int64_t> lastProcessUs { 0 };  // 宿主侧插件处理耗时（µs）
     std::atomic<std::int32_t> pluginLatencySamples { 0 }; // 插件上报的处理延迟（采样）
+    std::atomic<std::uint32_t> pluginHasSidechain { 0 };  // 插件是否提供侧链输入总线
     std::atomic<std::uint32_t> errorLength { 0 };   // 宿主失败原因（UTF-8）字节数
     char errorText[kMaxErrorBytes] {};              // 宿主失败原因，客户端据此显示具体错误
 

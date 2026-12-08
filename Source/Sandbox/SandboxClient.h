@@ -68,6 +68,9 @@ public:
 
     // 立体声就地处理：input / output 均为 2 通道。返回 false 表示本块已静音旁通。
     bool process (const float* const* input, float* const* output, int numSamples);
+    // 带侧链输入的版本：sidechainInput 为 2 通道（可为 nullptr，表示静音侧链）。
+    bool process (const float* const* input, const float* const* sidechainInput,
+                  float* const* output, int numSamples);
 
     ClientStats stats() const;
     LatencySummary latencySummary() const;
@@ -96,6 +99,9 @@ public:
 
     /** 插件上报的处理延迟（采样）；宿主未就绪时返回 0。 */
     int pluginLatencySamples() const;
+
+    /** 插件是否提供侧链输入总线（宿主启动时上报）。 */
+    bool pluginHasSidechainBus() const;
 
     // 测试注入：强杀宿主，模拟插件崩溃。
     bool terminateHost() const;

@@ -30,7 +30,8 @@ namespace minimixer
 //==============================================================================
 /** 进程外插件节点。
 
-    只支持立体声输入 / 输出，不支持侧链、MIDI 与参数自动化。
+    只支持立体声主输入 / 输出；插件提供辅助输入总线时，第 2 条输入总线
+    作为侧链转发给宿主进程。不支持 MIDI 与参数自动化。
     编辑器窗口是主程序里的独立窗口，插件界面由宿主进程绘制后
     通过 SetParent 嵌入到该窗口的 HWND 中。
 */
@@ -56,7 +57,11 @@ public:
     bool hasCrashed() const override;
     juce::String getCrashReason() const override;
     bool isInProcess() const override        { return false; }
-    bool hasSidechainBus() const override    { return false; }
+    /** 宿主上报的插件是否提供侧链输入总线。 */
+    bool hasSidechainBus() const override
+    {
+        return running.load (std::memory_order_relaxed) && client.pluginHasSidechainBus();
+    }
 
     int getReportedLatencySamples() const override { return client.pluginLatencySamples(); }
     int getBridgeLatencySamples() const override   { return 0; }

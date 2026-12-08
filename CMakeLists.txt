@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.22)
 # ==============================================================================
 set(MINIMIXER_VERSION_MAJOR 0)     # x 位
 set(MINIMIXER_VERSION_MINOR 1)     # y 位
-set(MINIMIXER_VERSION_PATCH 3)     # z 位
+set(MINIMIXER_VERSION_PATCH 4)     # z 位
 set(MINIMIXER_VERSION "${MINIMIXER_VERSION_MAJOR}.${MINIMIXER_VERSION_MINOR}.${MINIMIXER_VERSION_PATCH}")
 set(MINIMIXER_DISPLAY_VERSION "${MINIMIXER_VERSION} Release")   # UI / About 展示用
 
