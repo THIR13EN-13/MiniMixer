@@ -194,14 +194,14 @@ void StereoToMonoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     if (numChannels >= 2 && numSamples > 0)
     {
-        // 立体声下混为单声道：L+R 求和写入通道 0（0dB 不缩放，
-        // 与 mono-in 插件的求和方式保持一致）。输出总线为 mono，下游只取通道 0。
+        // 立体声取平均下混为单声道，与 mono-in 插件保持一致，避免同相信号增加 6 dB。
+        // 输出总线为 mono，下游只取通道 0。
         const float* left  = buffer.getReadPointer (0);
         const float* right = buffer.getReadPointer (1);
         auto* mono = buffer.getWritePointer (0);
 
         for (int i = 0; i < numSamples; ++i)
-            mono[i] = left[i] + right[i];
+            mono[i] = 0.5f * (left[i] + right[i]);
     }
 }
 

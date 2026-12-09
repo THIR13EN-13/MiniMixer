@@ -333,13 +333,13 @@ void LocalPluginNode::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
         if (mainChannels == 1 && bufferChannels >= 2)
         {
-            // mono-in 插件：把立体声输入求和成单声道（0dB）
+            // mono-in 插件：立体声取平均降混为单声道，避免同相信号叠加后增加 6 dB。
             const float* left  = buffer.getReadPointer (0);
             const float* right = buffer.getReadPointer (1);
             auto* mono = mainBusBuffer.getWritePointer (0);
 
             for (int i = 0; i < numSamples; ++i)
-                mono[i] = left[i] + right[i];
+                mono[i] = 0.5f * (left[i] + right[i]);
         }
         else
         {

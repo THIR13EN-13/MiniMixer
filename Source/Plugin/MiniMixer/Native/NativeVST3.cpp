@@ -961,7 +961,7 @@ bool PluginInstance::process (const float* const* inputs, const float* const* si
     {
         if (impl->inputChannelCount == 1)
         {
-            // 单声道插件：把立体声输入降混为单声道（右声道缺失时直接用左声道）。
+            // 单声道插件：与进程内宿主一致，立体声取平均降混为单声道。
             if (impl->monoInput.size() >= static_cast<std::size_t> (numSamples))
             {
                 for (int index = 0; index < numSamples; ++index)
