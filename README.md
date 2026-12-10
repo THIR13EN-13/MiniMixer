@@ -7,7 +7,7 @@ MiniMixer 不是 DAW，也不是完整宿主，它只做混音台该做的事：
 > A lightweight, always-on real-time audio mixer for Windows, built with JUCE + C++17.
 > VST3 plugin chain, ASIO low-latency I/O and virtual audio cable routing.
 
-- 当前版本：0.1.5（早期开发阶段，接口与行为仍可能变化）
+- 当前版本：0.1.7（早期开发阶段，接口与行为仍可能变化）
 - 平台：Windows 10 / 11 x64
 
 ## 功能
@@ -18,7 +18,7 @@ MiniMixer 不是 DAW，也不是完整宿主，它只做混音台该做的事：
 - **低延迟音频**：ASIO 与 WASAPI 设备支持，输入/输出设备可分别指定
 - **延迟监控**：状态栏与插件监视器实时显示真实往返延迟（输入缓冲 + 最长激活效果链 + 输出缓冲），旁路/静音链路不计入
 - **虚拟声卡路由**：通过 ASIOVADPRO 虚拟设备把处理后的音频回送给系统（驱动需自行获取，见下文）
-- **内置原生插件**：Tone Generator、Limiter & Compressor，以及独立可用的 MiniMixer VST3
+- **内置VST3插件**：Tone Generator、Limiter & Compressor、MiniMixer、SpatialMixer（虚拟7.1效果）、Voice Denoise
 - **录音与回放**：录制输入/总线音频，带波形显示
 - **蓝牙音频传入**：支持蓝牙设备的电脑，与手机连接后支持在轨道输入选择将手机音频传入通道
 - **快捷键**：键盘、MIDI、HID 设备快捷键捕获与绑定
