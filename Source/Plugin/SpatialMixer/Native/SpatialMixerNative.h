@@ -42,11 +42,15 @@ struct BusDefinition
     bool stereo;
 };
 
-inline constexpr int kBusCount = 5;
+inline constexpr int kBusCount = 6;
 /** 界面顶部实际显示的全局旋钮数量（输出电平与直达声不再提供旋钮）。 */
-inline constexpr int kGlobalKnobCount = 12;
+inline constexpr int kGlobalKnobCount = 13;
 
-/** 输入 / 输出轨之外的 5 条总线，顺序与编辑器轨道 1..5 一致。 */
+/**
+ * 输入 / 输出轨之外的 6 条总线，顺序与编辑器轨道 1..6 一致。
+ * 最后一条是次低音：speakerLeft / speakerRight 为 -1，表示它不对应任何虚拟音箱，
+ * 信号在双耳解码之后单独生成，因此不参与上混与 HRIR 卷积。
+ */
 inline const std::array<BusDefinition, kBusCount>& busLayout()
 {
     static const std::array<BusDefinition, kBusCount> layout {{
@@ -55,8 +59,18 @@ inline const std::array<BusDefinition, kBusCount>& busLayout()
         { L"低频", L"LFE",     3, 3, false },
         { L"侧置", L"Ls / Rs", 4, 5, true },
         { L"后置", L"Lb / Rb", 6, 7, true },
+        { L"次低音", L"SUB",  -1, -1, true },
     }};
     return layout;
+}
+
+/** 次低音总线的下标（没有对应音箱的那一条）。 */
+inline int subharmonicBusIndex() noexcept
+{
+    for (int index = 0; index < kBusCount; ++index)
+        if (busLayout()[static_cast<std::size_t> (index)].speakerLeft < 0)
+            return index;
+    return -1;
 }
 
 class SpatialMixerPlugin final : public Steinberg::Vst::Component,
@@ -66,9 +80,9 @@ class SpatialMixerPlugin final : public Steinberg::Vst::Component,
 public:
     /** 虚拟音箱数（双耳渲染器的输入声道数）。 */
     static constexpr int channelCount = kSpeakerCount;
-    /** 总线数：8 只音箱两两合并成 5 条轨道。 */
+    /** 总线数：8 只音箱两两合并成 5 条轨道，另加 1 条次低音总线。 */
     static constexpr int busCount = kBusCount;
-    /** 编辑器轨道数：输入轨 + 5 条总线 + 输出轨。 */
+    /** 编辑器轨道数：输入轨 + 6 条总线 + 输出轨。 */
     static constexpr int stripCount = busCount + 2;
     static constexpr int maxSlots = 3;
 
@@ -165,7 +179,7 @@ public:
     Steinberg::IPlugView* PLUGIN_API createView (Steinberg::FIDString name) SMTG_OVERRIDE;
 
     // ---- 编辑器侧访问接口 ----------------------------------------------------
-    /** stripIndex：0 = 输入轨，1..8 = 音箱轨，9 = 输出轨。 */
+    /** stripIndex：0 = 输入轨，1..6 = 总线轨，7 = 输出轨。 */
     ChannelState getStripState (int stripIndex, bool includePluginStates = true) const;
     std::uint32_t getRevision() const noexcept { return revision.load(); }
     int getTotalLatencySamples() const noexcept { return totalLatency.load(); }
@@ -204,6 +218,7 @@ public:
         globalPeakDb,          // 250 Hz 钟形增益（dB）
         globalStereoBass,      // 立体声低频量感（低音总线电平）
         globalDryMix,          // 直达声比例（原始立体声直混量）
+        globalSubMix,          // 次谐波混合量（0 = 关闭，1 = 全湿）
         globalParameterCount
     };
 
@@ -253,18 +268,23 @@ private:
             if (size <= 0)
                 return;
             delaySamples = std::max (0, std::min (delaySamples, size - 1));
+            const auto readBack = size - delaySamples;
             for (int sample = 0; sample < numSamples; ++sample)
             {
                 const auto valueLeft = inputLeft[sample] * gain;
                 const auto valueRight = inputRight[sample] * gain;
                 left[static_cast<std::size_t> (writeIndex)] = valueLeft;
                 right[static_cast<std::size_t> (writeIndex)] = valueRight;
-                const auto readIndex = (writeIndex + size - delaySamples) % size;
+                auto readIndex = writeIndex + readBack;
+                if (readIndex >= size)
+                    readIndex -= size;
                 outputLeft[sample] = left[static_cast<std::size_t> (readIndex)];
                 outputRight[sample] = right[static_cast<std::size_t> (readIndex)];
                 peakLeft = std::max (peakLeft, std::abs (valueLeft));
                 peakRight = std::max (peakRight, std::abs (valueRight));
-                writeIndex = (writeIndex + 1) % size;
+                ++writeIndex;
+                if (writeIndex >= size)
+                    writeIndex = 0;
             }
         }
     };
@@ -280,7 +300,7 @@ private:
     };
 
     mutable std::mutex audioMutex;
-    /** 5 条总线：前置 / 中置 / 低频 / 侧置 / 后置，各自一条插件链。 */
+    /** 6 条总线：前置 / 中置 / 低频 / 侧置 / 后置 / 次低音，各自一条插件链。 */
     std::array<ChannelRuntime, busCount> buses;
     /** 输入轨（上混前）与输出轨（双耳渲染后）的独立插件链。 */
     ChannelRuntime inputStrip;

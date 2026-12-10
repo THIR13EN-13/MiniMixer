@@ -76,6 +76,7 @@ using minimixer::sandbox::SharedHeader;
 namespace
 {
 constexpr int kHostSpinIterations = 2048; // 事件等待前短暂抢跑；避免长 PAUSE 在新型 CPU 上形成毫秒级空转
+constexpr DWORD kEditorWindowExStyle = WS_EX_DLGMODALFRAME; // 保留标题栏但不显示窗口图标
 
 struct HostOptions
 {
@@ -502,7 +503,8 @@ int wmain (int argc, wchar_t** argv)
         RECT frameRect { 0, 0, std::max (1, size.getWidth()), std::max (1, size.getHeight()) };
         AdjustWindowRectEx (&frameRect,
                             static_cast<DWORD> (GetWindowLongW (editor.window, GWL_STYLE)),
-                            FALSE, 0);
+                            FALSE,
+                            static_cast<DWORD> (GetWindowLongW (editor.window, GWL_EXSTYLE)));
         SetWindowPos (editor.window, nullptr, 0, 0,
                       frameRect.right - frameRect.left, frameRect.bottom - frameRect.top,
                       SWP_NOZORDER | SWP_NOACTIVATE);
@@ -586,11 +588,11 @@ int wmain (int argc, wchar_t** argv)
             ? WS_OVERLAPPEDWINDOW
             : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
         RECT frameRect { 0, 0, width, height };
-        AdjustWindowRectEx (&frameRect, frameStyle, FALSE, 0);
+        AdjustWindowRectEx (&frameRect, frameStyle, FALSE, kEditorWindowExStyle);
         const int frameWidth = frameRect.right - frameRect.left;
         const int frameHeight = frameRect.bottom - frameRect.top;
 
-        HWND window = CreateWindowExW (0, className, L"MiniMixer 沙箱插件编辑器",
+        HWND window = CreateWindowExW (kEditorWindowExStyle, className, description.name.c_str(),
                                        frameStyle, CW_USEDEFAULT, CW_USEDEFAULT,
                                        frameWidth, frameHeight, nullptr, nullptr,
                                        GetModuleHandleW (nullptr), nullptr);

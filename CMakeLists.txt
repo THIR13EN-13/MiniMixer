@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.22)
 # ==============================================================================
 set(MINIMIXER_VERSION_MAJOR 0)     # x 位
 set(MINIMIXER_VERSION_MINOR 1)     # y 位
-set(MINIMIXER_VERSION_PATCH 5)     # z 位
+set(MINIMIXER_VERSION_PATCH 7)     # z 位
 set(MINIMIXER_VERSION "${MINIMIXER_VERSION_MAJOR}.${MINIMIXER_VERSION_MINOR}.${MINIMIXER_VERSION_PATCH}")
 set(MINIMIXER_DISPLAY_VERSION "${MINIMIXER_VERSION} Release")   # UI / About 展示用
 
@@ -295,6 +295,24 @@ if(WIN32)
         Source/Plugin/Limiter/Native/LimiterNative.h
         Source/Plugin/Limiter/Native/LimiterView.cpp
         Source/Plugin/Limiter/Native/LimiterView.h)
+
+    minimixer_add_native_vst3(VoiceDenoiseNative "Voice Denoise"
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseNative.cpp
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseNative.h
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseView.cpp
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseView.h
+        Source/Plugin/VoiceDenoise/Native/MonoDenoiseEngine.cpp
+        Source/Plugin/VoiceDenoise/Native/MonoDenoiseEngine.h
+        Source/Plugin/VoiceDenoise/Native/CausalFilterBank.cpp
+        Source/Plugin/VoiceDenoise/Native/CausalFilterBank.h
+        Source/Plugin/VoiceDenoise/Native/FftPathB.cpp
+        Source/Plugin/VoiceDenoise/Native/FftPathB.h
+        Source/Plugin/VoiceDenoise/Native/CausalVoiceModel.cpp
+        Source/Plugin/VoiceDenoise/Native/CausalVoiceModel.h
+        Source/Plugin/VoiceDenoise/Native/NoiseProfileEstimator.cpp
+        Source/Plugin/VoiceDenoise/Native/NoiseProfileEstimator.h
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseModelWeights.h
+        Source/Plugin/VoiceDenoise/Native/VoiceDenoiseState.h)
 endif()
 
 # ==============================================================================
@@ -485,14 +503,8 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:LimiterNative>"
                 "$<TARGET_FILE_DIR:MiniMixer>/Plugins/LimiterCompressor.vst3")
-        # 原生目标直接生成 Windows 单文件 VST3，同步到 Release 根目录和 Plugins。
+        # 原生目标直接生成 Windows 单文件 VST3，只同步到主程序的 Plugins 目录。
         add_custom_command(TARGET MiniMixerVST3_VST3 POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>"
-            COMMAND ${CMAKE_COMMAND} -E rm -rf
-                "$<TARGET_FILE_DIR:MiniMixer>/MiniMixer.vst3"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:MiniMixerVST3_VST3>"
-                "$<TARGET_FILE_DIR:MiniMixer>/MiniMixer.vst3"
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:MiniMixer>/Plugins"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "$<TARGET_FILE:MiniMixerVST3_VST3>"

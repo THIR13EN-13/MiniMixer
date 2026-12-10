@@ -22,7 +22,9 @@ const Steinberg::TUID spatialMixerClassId = INLINE_UID (
 namespace
 {
 constexpr std::uint32_t stateMagic = 0x31584D53u; // SMX1
-constexpr std::uint32_t stateVersion = 10;
+constexpr std::uint32_t stateVersion = 12;
+/** 版本 11 及更早写出的总线数：当时还没有独立的次低音总线。 */
+constexpr std::uint32_t previousBusCount = 5;
 constexpr std::uint32_t minimumStateVersion = 1;
 constexpr std::size_t maximumStateBytes = 512u * 1024u * 1024u;
 constexpr float minimumGainDb = -60.0f;
@@ -352,8 +354,14 @@ void SpatialMixerPlugin::updateLatencyLocked()
         maximum = std::max (maximum, latency);
     }
     chainLatency = maximum;
-    for (auto& bus : buses)
-        bus.align.resize (maximum + 1);
+    for (int index = 0; index < busCount; ++index)
+    {
+        // 次低音总线在双耳解码之后才生成，需要额外留出解码器自身的延迟，
+        // 才能和经过 HRIR 卷积的其余总线在同一采样点对齐。
+        const auto& definition = busLayout()[static_cast<std::size_t> (index)];
+        const auto extra = definition.speakerLeft < 0 ? decoder.latencySamples() : 0;
+        buses[static_cast<std::size_t> (index)].align.resize (maximum + 1 + extra);
+    }
     // 输入 / 输出轨不参与总线间的延时对齐。
     inputStrip.align.resize (1);
     outputStrip.align.resize (1);
@@ -555,18 +563,22 @@ void SpatialMixerPlugin::processChunk (const float* const* inputs, float* const*
     const auto* inputRight = hostInputCopies[1].data();
 
     // 输入 Stereo：在 M/S 域缩放 Side，0 = 单声道，1 = 原始立体声，2 = 最大展宽。
+    // 宽度为 1 时整段 M/S 往返是恒等变换，直接跳过。
     const auto widthTarget = clampValue (inputWidth.load(), 0.0f, 2.0f);
-    const auto widthStep = (widthTarget - smoothedInputWidth) / static_cast<float> (numSamples);
-    for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+    if (widthTarget != 1.0f || smoothedInputWidth != 1.0f)
     {
-        const auto position = static_cast<std::size_t> (sample);
-        const auto left = hostInputCopies[0][position];
-        const auto right = hostInputCopies[1][position];
-        const auto mid = 0.5f * (left + right);
-        const auto side = 0.5f * (left - right)
-                          * (smoothedInputWidth + widthStep * static_cast<float> (sample + 1));
-        hostInputCopies[0][position] = mid + side;
-        hostInputCopies[1][position] = mid - side;
+        const auto widthStep = (widthTarget - smoothedInputWidth) / static_cast<float> (numSamples);
+        for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+        {
+            const auto position = static_cast<std::size_t> (sample);
+            const auto left = hostInputCopies[0][position];
+            const auto right = hostInputCopies[1][position];
+            const auto mid = 0.5f * (left + right);
+            const auto side = 0.5f * (left - right)
+                              * (smoothedInputWidth + widthStep * static_cast<float> (sample + 1));
+            hostInputCopies[0][position] = mid + side;
+            hostInputCopies[1][position] = mid - side;
+        }
     }
     smoothedInputWidth = widthTarget;
 
@@ -581,8 +593,11 @@ void SpatialMixerPlugin::processChunk (const float* const* inputs, float* const*
     // 同一组的两只音箱写进同一条总线的左右声道，之后整条总线共用插件链。
     for (int busIndex = 0; busIndex < busCount; ++busIndex)
     {
-        auto& bus = buses[static_cast<std::size_t> (busIndex)];
         const auto& definition = busLayout()[static_cast<std::size_t> (busIndex)];
+        // 次低音总线没有对应音箱：信号在解码之后单独生成，这里不做上混。
+        if (definition.speakerLeft < 0)
+            continue;
+        auto& bus = buses[static_cast<std::size_t> (busIndex)];
         const int speakers[2] = { definition.speakerLeft, definition.speakerRight };
         const int busChannels = definition.stereo ? 2 : 1;
         for (int side = 0; side < busChannels; ++side)
@@ -590,11 +605,19 @@ void SpatialMixerPlugin::processChunk (const float* const* inputs, float* const*
             const auto speaker = static_cast<std::size_t> (speakers[side]);
             const auto& gains = upmixGains[speaker];
             auto& buffer = bus.buffer[static_cast<std::size_t> (side)];
+            // 静音总线整段跳过上混与去相关，直接写零。
+            if (bus.model.muted)
+            {
+                std::fill (buffer.begin(), buffer.begin() + numSamples, 0.0f);
+                continue;
+            }
             auto& history = upmixDelay[speaker];
             auto& writeIndex = upmixDelayIndices[speaker];
             const auto historySize = static_cast<int> (history.size());
             const auto& taps = velvetTaps[speaker];
-            const auto amount = velvetMix[speaker];
+            // 静音总线不再做去相关：省掉每条总线每采样数百次稀疏卷积。
+            const auto amount = bus.model.muted ? 0.0f : velvetMix[speaker];
+            const auto diffuse = ! taps.empty() && amount > 0.0001f;
             for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
             {
                 const auto position = static_cast<std::size_t> (sample);
@@ -604,20 +627,25 @@ void SpatialMixerPlugin::processChunk (const float* const* inputs, float* const*
                 if (historySize > 0)
                 {
                     history[static_cast<std::size_t> (writeIndex)] = mono;
-                    if (! taps.empty() && amount > 0.0001f)
+                    if (diffuse)
                     {
                         float decorrelated = 0.0f;
                         for (const auto& tap : taps)
                         {
-                            const auto readIndex
-                                = (writeIndex + historySize - tap.delay) % historySize;
+                            // 用条件减法代替取模：延迟一定小于缓冲区长度，
+                            // 每抽头省下一次整数除法。
+                            auto readIndex = writeIndex - tap.delay;
+                            if (readIndex < 0)
+                                readIndex += historySize;
                             decorrelated += history[static_cast<std::size_t> (readIndex)]
                                             * tap.gain;
                         }
                         // 相干 ↔ 扩散的连续混合，旋钮在中间位置也能听出差别。
                         mono = mono * (1.0f - amount) + decorrelated * amount;
                     }
-                    writeIndex = (writeIndex + 1) % historySize;
+                    ++writeIndex;
+                    if (writeIndex >= historySize)
+                        writeIndex = 0;
                 }
                 buffer[position] = mono;
             }
@@ -628,36 +656,105 @@ void SpatialMixerPlugin::processChunk (const float* const* inputs, float* const*
                        bus.buffer[1].begin());
 
         // 总线插件链 + 推子，并按各总线插件延迟做对齐。
-        processStripChain (bus, bus.buffer[0].data(), bus.buffer[1].data(), numSamples,
-                           chainLatency - busChainLatency[static_cast<std::size_t> (busIndex)],
-                           nullptr, nullptr);
+        const auto busDelay = chainLatency - busChainLatency[static_cast<std::size_t> (busIndex)];
+        bool hasChain = false;
+        for (int slot = 0; slot < maxSlots; ++slot)
+        {
+            if (bus.plugins[static_cast<std::size_t> (slot)] != nullptr
+                && ! bus.model.plugins[static_cast<std::size_t> (slot)].bypassed)
+                hasChain = true;
+        }
+        // 直通：没有插件、0 dB、无延时且未静音时增益与延时都是恒等的，
+        // 直接引用上混缓冲，省掉整块环形缓冲的读写。
+        const auto passthrough = ! hasChain && ! bus.model.muted && busDelay == 0
+                                 && std::abs (bus.model.gainDb) < 0.001f;
+        const float* busLeft = nullptr;
+        const float* busRight = nullptr;
+        if (passthrough)
+        {
+            // 只扫一遍峰值，供电平表使用。
+            float peakLeft = 0.0f;
+            float peakRight = 0.0f;
+            for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+            {
+                peakLeft = std::max (peakLeft, std::abs (bus.buffer[0][static_cast<std::size_t> (sample)]));
+                peakRight = std::max (peakRight, std::abs (bus.buffer[1][static_cast<std::size_t> (sample)]));
+            }
+            const auto previousLeft = bus.levels[0].load() * 0.86f;
+            const auto previousRight = bus.levels[1].load() * 0.86f;
+            bus.levels[0].store (std::max (peakLeft, previousLeft));
+            bus.levels[1].store (std::max (peakRight, previousRight));
+            busLeft = bus.buffer[0].data();
+            busRight = bus.buffer[1].data();
+        }
+        else
+        {
+            processStripChain (bus, bus.buffer[0].data(), bus.buffer[1].data(), numSamples,
+                               busDelay, nullptr, nullptr);
+            busLeft = bus.aligned[0].data();
+            busRight = bus.aligned[1].data();
+        }
 
         const auto speakerLeft = static_cast<std::size_t> (definition.speakerLeft);
         const auto speakerRight = static_cast<std::size_t> (definition.speakerRight);
         // 双耳渲染器按单声道点声源处理，左右两路传同一路（平均后仍是原信号）。
-        decoderLeft[speakerLeft] = bus.aligned[0].data();
-        decoderRight[speakerLeft] = bus.aligned[0].data();
-        decoderLeft[speakerRight] = bus.aligned[1].data();
-        decoderRight[speakerRight] = bus.aligned[1].data();
+        decoderLeft[speakerLeft] = busLeft;
+        decoderRight[speakerLeft] = busLeft;
+        decoderLeft[speakerRight] = busRight;
+        decoderRight[speakerRight] = busRight;
     }
 
-    decoder.process (decoderLeft, decoderRight, outputs[0], outputs[1], numSamples);
+    // 次低音直接从插件输入取源，不经过渲染与均衡链；生成结果写入次低音总线缓冲。
+    const auto subBusIndex = subharmonicBusIndex();
+    auto* subBus = subBusIndex >= 0 ? &buses[static_cast<std::size_t> (subBusIndex)] : nullptr;
+    decoder.process (decoderLeft, decoderRight, outputs[0], outputs[1], numSamples,
+                     hostInputCopies[0].data(), hostInputCopies[1].data(),
+                     subBus != nullptr ? subBus->buffer[0].data() : nullptr,
+                     subBus != nullptr ? subBus->buffer[1].data() : nullptr);
 
-    // 输出 Stereo：双耳渲染之后再整体缩放 Side。
-    const auto outputTarget = clampValue (outputWidth.load(), 0.0f, 2.0f);
-    const auto outputStep = (outputTarget - smoothedOutputWidth) / static_cast<float> (numSamples);
-    for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+    // 次低音总线：与其余总线一样走插件链 + 推子，延迟补齐到与渲染输出对齐后再相加。
+    if (subBus != nullptr)
     {
-        const auto mid = 0.5f * (outputs[0][sample] + outputs[1][sample]);
-        const auto side = 0.5f * (outputs[0][sample] - outputs[1][sample])
-                          * (smoothedOutputWidth + outputStep * static_cast<float> (sample + 1));
-        outputs[0][sample] = mid + side;
-        outputs[1][sample] = mid - side;
+        processStripChain (*subBus, subBus->buffer[0].data(), subBus->buffer[1].data(),
+                           numSamples,
+                           decoder.latencySamples()
+                               + chainLatency
+                               - busChainLatency[static_cast<std::size_t> (subBusIndex)],
+                           nullptr, nullptr);
+        if (! subBus->model.muted)
+        {
+            const auto* sourceLeft = subBus->aligned[0].data();
+            const auto* sourceRight = subBus->aligned[1].data();
+            // 次低音立体声处理：左右互相串一点（0.7 / 0.3），
+            // 保留一点宽度，但两边始终共享同一个低频主体，不会散开。
+            for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+            {
+                const auto left = sourceLeft[sample];
+                const auto right = sourceRight[sample];
+                outputs[0][sample] += 0.7f * left + 0.3f * right;
+                outputs[1][sample] += 0.3f * left + 0.7f * right;
+            }
+        }
+    }
+
+    // 输出 Stereo：双耳渲染之后再整体缩放 Side；宽度为 1 时是恒等变换，跳过。
+    const auto outputTarget = clampValue (outputWidth.load(), 0.0f, 2.0f);
+    if (outputTarget != 1.0f || smoothedOutputWidth != 1.0f)
+    {
+        const auto outputStep = (outputTarget - smoothedOutputWidth) / static_cast<float> (numSamples);
+        for (Steinberg::int32 sample = 0; sample < numSamples; ++sample)
+        {
+            const auto mid = 0.5f * (outputs[0][sample] + outputs[1][sample]);
+            const auto side = 0.5f * (outputs[0][sample] - outputs[1][sample])
+                              * (smoothedOutputWidth + outputStep * static_cast<float> (sample + 1));
+            outputs[0][sample] = mid + side;
+            outputs[1][sample] = mid - side;
+        }
     }
     smoothedOutputWidth = outputTarget;
 
     // 直达声：延时对齐到双耳渲染的实际延迟后按比例交叉混回输出，
-    // 否则干的输入与湿的渲染相差约 2.4 ms，会产生密集的梳状抵消。
+    // 否则干的输入与湿的渲染相差数毫秒，会产生密集的梳状抵消。
     const auto dryTarget = clampValue (globalParameters[globalDryMix].load(), 0.0f, 1.0f);
     if (dryTarget > 0.0001f)
     {
@@ -873,7 +970,28 @@ void SpatialMixerPlugin::updateDecoderLocked()
     decoder.setLfeCutoff (globalParameters[globalLfeCutoff].load());
     decoder.setOutputLevel (globalParameters[globalOutputLevel].load());
     decoder.setStereoBassGain (globalParameters[globalStereoBass].load());
+    decoder.setSubMix (globalParameters[globalSubMix].load());
     decoder.setTone (globalParameters[globalShelfDb].load(), globalParameters[globalPeakDb].load());
+
+    // 静音的总线直接关闭对应音箱的渲染，省掉整条卷积，而不是只把输出乘零。
+    std::uint32_t inputMask = 0;
+    for (int speaker = 0; speaker < channelCount; ++speaker)
+    {
+        const auto busIndex = busForSpeaker (speaker);
+        if (busIndex < 0 || busIndex >= busCount)
+            continue;
+        if (! buses[static_cast<std::size_t> (busIndex)].model.muted)
+            inputMask |= 1u << speaker;
+    }
+    // LFE 的低频被折算进前左 / 前右两只音箱，因此低频总线开启时这两只仍需卷积。
+    auto convolveMask = inputMask;
+    if ((inputMask & (1u << 3)) != 0)
+        convolveMask |= (1u << 0) | (1u << 1);
+    decoder.setRenderMask (inputMask, convolveMask);
+
+    // SUB 总线静音时连次低音生成一起停掉。
+    const auto subIndex = subharmonicBusIndex();
+    decoder.setSubEnabled (subIndex < 0 || ! buses[static_cast<std::size_t> (subIndex)].model.muted);
 }
 
 void SpatialMixerPlugin::updateUpmixLocked()
@@ -932,8 +1050,8 @@ void SpatialMixerPlugin::updateUpmixLocked()
                 static_cast<int> (std::lround (currentSampleRate * spanMilliseconds / 1000.0)),
                 1, std::max (1, bufferSize - 2));
             const auto count = std::clamp (
-                static_cast<int> (std::lround (currentSampleRate * spanMilliseconds / 1000.0 * 1.5)),
-                4, 512);
+                static_cast<int> (std::lround (currentSampleRate * spanMilliseconds / 1000.0 * 0.08)),
+                4, 64);
             std::mt19937 generator (static_cast<std::uint32_t> (index * 7919 + 13007));
             std::uniform_int_distribution<int> delayDistribution (0, span);
             std::uniform_int_distribution<int> signDistribution (0, 1);
@@ -955,6 +1073,7 @@ void SpatialMixerPlugin::setStripMuted (int stripIndex, bool muted)
         if (runtime == nullptr)
             return;
         runtime->model.muted = muted;
+        updateDecoderLocked();
     }
     notifyChanged();
 }
@@ -987,18 +1106,19 @@ float SpatialMixerPlugin::globalParameterDefault (int index) noexcept
     {
         case globalCrossover:   return 80.0f;
         case globalLfeCutoff:   return 120.0f;
-        case globalSideDelay:   return 0.7f;
-        case globalRearDelay:   return 0.7f;
-        case globalFrontGain:   return 0.75f;
-        case globalCenterGain:  return 0.25f;
+        case globalSideDelay:   return 0.3f;
+        case globalRearDelay:   return 0.3f;
+        case globalFrontGain:   return 0.7f;
+        case globalCenterGain:  return 0.7f;
         case globalLfeGain:     return 0.5f;
-        case globalSideGain:    return 0.45f;
-        case globalRearGain:    return 0.25f;
+        case globalSideGain:    return 0.5f;
+        case globalRearGain:    return 0.5f;
         case globalOutputLevel: return 0.6f;
         case globalShelfDb:     return 0.0f;
         case globalPeakDb:      return 0.0f;
-        case globalStereoBass:  return 0.6f;
+        case globalStereoBass:  return 0.5f;
         case globalDryMix:      return 0.0f;
+        case globalSubMix:      return 0.4f;
         default:                return 0.0f;
     }
 }
@@ -1033,6 +1153,9 @@ void SpatialMixerPlugin::setGlobalParameter (int index, float value)
         case globalPeakDb:
             clamped = clampValue (value, -12.0f, 12.0f);
             break;
+        case globalSubMix:
+            clamped = clampValue (value, 0.0f, 1.0f);
+            break;
         default:
             clamped = clampValue (value, 0.0f, 2.0f);
             break;
@@ -1050,6 +1173,8 @@ void SpatialMixerPlugin::setGlobalParameter (int index, float value)
             decoder.setOutputLevel (clamped);
         else if (index == globalStereoBass)
             decoder.setStereoBassGain (clamped);
+        else if (index == globalSubMix)
+            decoder.setSubMix (clamped);
         else if (index == globalShelfDb || index == globalPeakDb)
             decoder.setTone (globalParameters[globalShelfDb].load(),
                              globalParameters[globalPeakDb].load());
@@ -1240,12 +1365,16 @@ Steinberg::tresult PLUGIN_API SpatialMixerPlugin::setState (Steinberg::IBStream*
     if (! reader.value (channelTotal) || ! reader.value (slotTotal))
         return Steinberg::kResultFalse;
     bool legacyLayout = false;
+    std::uint32_t savedBusCount = 0;
     if ((channelTotal == static_cast<std::uint32_t> (busCount)
+         || channelTotal == previousBusCount
          || channelTotal == static_cast<std::uint32_t> (channelCount))
         && slotTotal == static_cast<std::uint32_t> (maxSlots))
     {
-        // 版本 9 及更早写出的是 8 条音箱轨，需要按旧布局读取后合并。
+        // 版本 9 及更早写出的是 8 条音箱轨，需要按旧布局读取后合并；
+        // 版本 10~11 写出 5 条总线（没有次低音），版本 12 起 6 条。
         legacyLayout = channelTotal == static_cast<std::uint32_t> (channelCount);
+        savedBusCount = channelTotal;
         if (version >= 2 && ! reader.value (inputWidthValue))
             return Steinberg::kResultFalse;
         if (version >= 3 && ! reader.value (outputWidthValue))
@@ -1261,10 +1390,12 @@ Steinberg::tresult PLUGIN_API SpatialMixerPlugin::setState (Steinberg::IBStream*
         if (! reader.value (bassValue)
             || ! reader.value (channelTotal) || ! reader.value (slotTotal)
             || (channelTotal != static_cast<std::uint32_t> (channelCount)
+                && channelTotal != previousBusCount
                 && channelTotal != static_cast<std::uint32_t> (busCount))
             || slotTotal != static_cast<std::uint32_t> (maxSlots))
             return Steinberg::kResultFalse;
         legacyLayout = channelTotal == static_cast<std::uint32_t> (channelCount);
+        savedBusCount = channelTotal;
     }
     inputWidthValue = clampValue (inputWidthValue, 0.0f, 2.0f);
     outputWidthValue = clampValue (outputWidthValue, 0.0f, 2.0f);
@@ -1276,10 +1407,12 @@ Steinberg::tresult PLUGIN_API SpatialMixerPlugin::setState (Steinberg::IBStream*
         globalValues[static_cast<std::size_t> (index)] = globalParameterDefault (index);
     if (version >= 7)
     {
-        // 版本 7：12 个全局参数；版本 8 追加立体声低频量感；版本 9 追加直达声。
-        const auto count = version >= 9 ? globalParameterCount
-                          : version >= 8 ? globalParameterCount - 1
-                                         : globalParameterCount - 2;
+        // 版本 7：12 个全局参数；版本 8 追加立体声低频量感；版本 9 追加直达声；
+        // 版本 11 追加次谐波混合量，旧版本保持默认值。
+        const auto count = version >= 11 ? globalParameterCount
+                          : version >= 9  ? globalParameterCount - 1
+                          : version >= 8  ? globalParameterCount - 2
+                                          : globalParameterCount - 3;
         for (int index = 0; index < count; ++index)
         {
             if (! reader.value (globalValues[static_cast<std::size_t> (index)]))
@@ -1290,7 +1423,7 @@ Steinberg::tresult PLUGIN_API SpatialMixerPlugin::setState (Steinberg::IBStream*
     std::array<ChannelState, busCount> models;
     std::array<ChannelState, channelCount> legacyModels;
     auto* recordModels = legacyLayout ? legacyModels.data() : models.data();
-    const auto recordCount = legacyLayout ? channelCount : busCount;
+    const auto recordCount = legacyLayout ? channelCount : static_cast<int> (savedBusCount);
     for (int recordIndex = 0; recordIndex < recordCount; ++recordIndex)
     {
         auto& model = recordModels[recordIndex];
@@ -1333,6 +1466,9 @@ Steinberg::tresult PLUGIN_API SpatialMixerPlugin::setState (Steinberg::IBStream*
         for (int index = 0; index < busCount; ++index)
         {
             const auto& definition = busLayout()[static_cast<std::size_t> (index)];
+            // 次低音总线在旧版本里不存在，保持默认值。
+            if (definition.speakerLeft < 0 || definition.speakerRight < 0)
+                continue;
             const auto& left = legacyModels[static_cast<std::size_t> (definition.speakerLeft)];
             const auto& right = legacyModels[static_cast<std::size_t> (definition.speakerRight)];
             auto& model = models[static_cast<std::size_t> (index)];

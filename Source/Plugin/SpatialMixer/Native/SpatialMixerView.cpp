@@ -36,7 +36,7 @@ constexpr int stripWidth = 84;
 constexpr int stripGap = 8;
 constexpr int stripRowWidth = stripGap + SpatialMixerPlugin::stripCount * (stripWidth + stripGap);
 /** 顶部全局旋钮行的最小单元格宽度。 */
-constexpr int knobCellMinimum = 52;
+constexpr int knobCellMinimum = 44;
 constexpr int knobRowWidth = 24 + kGlobalKnobCount * knobCellMinimum;
 /** 固定窗口尺寸：编辑器不允许缩放。 */
 constexpr int fixedWindowWidth = stripRowWidth > knobRowWidth ? stripRowWidth : knobRowWidth;
@@ -69,6 +69,7 @@ const std::array<GlobalKnobDefinition, kGlobalKnobCount> globalKnobDefinitions {
     { SpatialMixerPlugin::globalShelfDb,     L"2.5k", -12.0f, 12.0f, 1 },
     { SpatialMixerPlugin::globalPeakDb,      L"250", -12.0f, 12.0f, 1 },
     { SpatialMixerPlugin::globalStereoBass,  L"立体低频", 0.0f, 2.0f, 2 },
+    { SpatialMixerPlugin::globalSubMix,      L"SUB", 0.0f, 1.0f, 2 },
 }};
 
 std::mutex pluginCacheMutex;
