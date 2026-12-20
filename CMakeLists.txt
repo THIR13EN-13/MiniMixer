@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.22)
 # ==============================================================================
 set(MINIMIXER_VERSION_MAJOR 0)     # x 位
 set(MINIMIXER_VERSION_MINOR 1)     # y 位
-set(MINIMIXER_VERSION_PATCH 7)     # z 位
+set(MINIMIXER_VERSION_PATCH 8)     # z 位
 set(MINIMIXER_VERSION "${MINIMIXER_VERSION_MAJOR}.${MINIMIXER_VERSION_MINOR}.${MINIMIXER_VERSION_PATCH}")
 set(MINIMIXER_DISPLAY_VERSION "${MINIMIXER_VERSION} Release")   # UI / About 展示用
 
@@ -296,6 +296,156 @@ if(WIN32)
         Source/Plugin/Limiter/Native/LimiterView.cpp
         Source/Plugin/Limiter/Native/LimiterView.h)
 
+    # 全新 1176 FET Limiter：独立 Rev D 降阶白盒模型，不随 MiniMixer 主程序构建。
+    minimixer_add_native_vst3(FET1176Native "Mini 76 FET"
+        Source/Plugin/FET1176/Native/RevDNetwork.cpp
+        Source/Plugin/FET1176/Native/RevDNetwork.h
+        Source/Plugin/FET1176/Native/Fet1176Dsp.cpp
+        Source/Plugin/FET1176/Native/Fet1176Dsp.h
+        Source/Plugin/FET1176/Native/Fet1176Native.cpp
+        Source/Plugin/FET1176/Native/Fet1176Native.h
+        Source/Plugin/FET1176/Native/Fet1176View.cpp
+        Source/Plugin/FET1176/Native/Fet1176View.h)
+    set_target_properties(FET1176Native PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release")
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        set_target_properties(FET1176Native PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release"
+            "LIBRARY_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release")
+    endforeach()
+
+    minimixer_add_native_vst3(Preamp610ANative "Mini 610 A"
+        Source/Plugin/Preamp610A/Native/Preamp610ACalibration.h
+        Source/Plugin/Preamp610A/Native/Preamp610ADsp.cpp
+        Source/Plugin/Preamp610A/Native/Preamp610ADsp.h
+        Source/Plugin/Preamp610A/Native/Preamp610ANative.cpp
+        Source/Plugin/Preamp610A/Native/Preamp610ANative.h
+        Source/Plugin/Preamp610A/Native/Preamp610AView.cpp
+        Source/Plugin/Preamp610A/Native/Preamp610AView.h)
+    set_target_properties(Preamp610ANative PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release")
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        set_target_properties(Preamp610ANative PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_BINARY_DIR}/Release"
+            "LIBRARY_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_BINARY_DIR}/Release")
+    endforeach()
+    add_custom_command(TARGET Preamp610ANative POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/release/Mini 610 A.vst3/Contents/x86_64-win"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:Preamp610ANative>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/release/Mini 610 A.vst3/Contents/x86_64-win/Mini 610 A.vst3"
+        COMMENT "Packaging Mini 610 A.vst3")
+
+    option(MINIMIXER_BUILD_PREAMP610A_TESTS "Build standalone 610-A tests and black-box measurement tools" OFF)
+    if(MINIMIXER_BUILD_PREAMP610A_TESTS)
+        add_executable(Preamp610ATests
+            Source/Plugin/Preamp610A/Tests/Preamp610ATests.cpp
+            Source/Plugin/Preamp610A/Native/Preamp610ADsp.cpp
+            Source/Plugin/Preamp610A/Native/Preamp610ADsp.h
+            Source/Plugin/Preamp610A/Native/Preamp610ANative.cpp
+            Source/Plugin/Preamp610A/Native/Preamp610ANative.h
+            Source/Plugin/Preamp610A/Native/Preamp610AView.cpp
+            Source/Plugin/Preamp610A/Native/Preamp610AView.h
+            ${_vst3_sdk_sources})
+        target_include_directories(Preamp610ATests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source/Plugin/Preamp610A/Native"
+            "${_vst3_sdk_dir}")
+        target_compile_definitions(Preamp610ATests PRIVATE
+            _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX PREAMP610A_UI_TESTING)
+        if(MSVC)
+            target_compile_options(Preamp610ATests PRIVATE /utf-8 /W3)
+        endif()
+        target_link_libraries(Preamp610ATests PRIVATE gdiplus ole32 user32 gdi32)
+        minimixer_optimize_release(Preamp610ATests)
+        set_target_properties(Preamp610ATests PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release")
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(TOUPPER "${config}" config_upper)
+            set_target_properties(Preamp610ATests PROPERTIES
+                "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release")
+        endforeach()
+    endif()
+
+    if(MINIMIXER_BUILD_PREAMP610A_TESTS)
+        add_executable(Preamp610AReferenceProbe
+            Source/Plugin/Preamp610A/Tests/Preamp610AReferenceProbe.cpp
+            "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.cpp"
+            "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.cpp"
+            ${_vst3_sdk_sources})
+        target_include_directories(Preamp610AReferenceProbe PRIVATE "${_vst3_sdk_dir}")
+        target_compile_definitions(Preamp610AReferenceProbe PRIVATE
+            _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX)
+        if(MSVC)
+            target_compile_options(Preamp610AReferenceProbe PRIVATE /utf-8 /W3)
+        endif()
+        target_link_libraries(Preamp610AReferenceProbe PRIVATE ole32)
+        set_target_properties(Preamp610AReferenceProbe PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release")
+        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(TOUPPER "${config}" config_upper)
+            set_target_properties(Preamp610AReferenceProbe PROPERTIES
+                "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release")
+        endforeach()
+    endif()
+
+    option(MINIMIXER_BUILD_FET1176_TESTS "Build standalone 1176 DSP and VST3 state tests" OFF)
+    if(MINIMIXER_BUILD_FET1176_TESTS)
+        add_executable(FET1176DspTests
+            Source/Plugin/FET1176/Tests/Fet1176DspTests.cpp
+            Source/Plugin/FET1176/Native/RevDNetwork.cpp
+            Source/Plugin/FET1176/Native/RevDNetwork.h
+            Source/Plugin/FET1176/Native/Fet1176Dsp.cpp
+            Source/Plugin/FET1176/Native/Fet1176Dsp.h)
+        target_include_directories(FET1176DspTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source/Plugin/FET1176/Native")
+        target_compile_definitions(FET1176DspTests PRIVATE
+            _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX)
+        if(MSVC)
+            target_compile_options(FET1176DspTests PRIVATE /utf-8 /W3)
+        endif()
+        minimixer_optimize_release(FET1176DspTests)
+
+        add_executable(FET1176StateTests
+            Source/Plugin/FET1176/Tests/Fet1176StateTests.cpp
+            Source/Plugin/FET1176/Native/RevDNetwork.cpp
+            Source/Plugin/FET1176/Native/RevDNetwork.h
+            Source/Plugin/FET1176/Native/Fet1176Dsp.cpp
+            Source/Plugin/FET1176/Native/Fet1176Dsp.h
+            Source/Plugin/FET1176/Native/Fet1176Native.cpp
+            Source/Plugin/FET1176/Native/Fet1176Native.h
+            Source/Plugin/FET1176/Native/Fet1176View.cpp
+            Source/Plugin/FET1176/Native/Fet1176View.h
+            ${_vst3_sdk_sources})
+        target_include_directories(FET1176StateTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source/Plugin/FET1176/Native"
+            "${_vst3_sdk_dir}")
+        target_compile_definitions(FET1176StateTests PRIVATE
+            _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX)
+        if(MSVC)
+            target_compile_options(FET1176StateTests PRIVATE /utf-8 /W3)
+        endif()
+        target_link_libraries(FET1176StateTests PRIVATE gdiplus ole32 user32 gdi32)
+        minimixer_optimize_release(FET1176StateTests)
+
+        add_executable(FET1176ReferenceProbe
+            Source/Plugin/FET1176/Tests/Fet1176ReferenceProbe.cpp
+            "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/hostclasses.cpp"
+            "${_vst3_sdk_dir}/public.sdk/source/vst/hosting/pluginterfacesupport.cpp"
+            ${_vst3_sdk_sources})
+        target_include_directories(FET1176ReferenceProbe PRIVATE "${_vst3_sdk_dir}")
+        target_compile_definitions(FET1176ReferenceProbe PRIVATE
+            _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX)
+        if(MSVC)
+            target_compile_options(FET1176ReferenceProbe PRIVATE /utf-8 /W3)
+        endif()
+        target_link_libraries(FET1176ReferenceProbe PRIVATE ole32)
+    endif()
+
     minimixer_add_native_vst3(VoiceDenoiseNative "Voice Denoise"
         Source/Plugin/VoiceDenoise/Native/VoiceDenoiseNative.cpp
         Source/Plugin/VoiceDenoise/Native/VoiceDenoiseNative.h
@@ -313,6 +463,22 @@ if(WIN32)
         Source/Plugin/VoiceDenoise/Native/NoiseProfileEstimator.h
         Source/Plugin/VoiceDenoise/Native/VoiceDenoiseModelWeights.h
         Source/Plugin/VoiceDenoise/Native/VoiceDenoiseState.h)
+
+    # PianoVocoder：128 个琴键频率切片的音量驱动 128 个无泛音正弦键，自带 Win32/GDI+ 面板。
+    minimixer_add_native_vst3(PianoVocoderNative "PianoVocoder"
+        Source/Plugin/PianoVocoder/Native/PianoVocoderNative.cpp
+        Source/Plugin/PianoVocoder/Native/PianoVocoderNative.h
+        Source/Plugin/PianoVocoder/Native/PianoVocoderView.cpp
+        Source/Plugin/PianoVocoder/Native/PianoVocoderView.h)
+    set_target_properties(PianoVocoderNative PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/release")
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        set_target_properties(PianoVocoderNative PROPERTIES
+            "RUNTIME_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release"
+            "LIBRARY_OUTPUT_DIRECTORY_${config_upper}" "${CMAKE_CURRENT_SOURCE_DIR}/release")
+    endforeach()
 endif()
 
 # ==============================================================================
@@ -374,6 +540,20 @@ if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
 endif()
 
 # ==============================================================================
+# 3.3 独立 SUB Harmonic VST3
+#     从 SpatialMixer 的 SUB 总线抽出的次谐波生成器：低频检测、低八度合成、
+#     输出电平和仅 SUB 监听；不依赖 HRIR、上混或 VST3 子插件宿主。
+# ==============================================================================
+if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+    minimixer_add_native_vst3(SubHarmonicNative "SUB Harmonic"
+        Source/Plugin/SubHarmonic/Native/SubHarmonicDsp.h
+        Source/Plugin/SubHarmonic/Native/SubHarmonicNative.cpp
+        Source/Plugin/SubHarmonic/Native/SubHarmonicNative.h
+        Source/Plugin/SubHarmonic/Native/SubHarmonicView.cpp
+        Source/Plugin/SubHarmonic/Native/SubHarmonicView.h)
+endif()
+
+# ==============================================================================
 # 3.5 沙箱原型：独立进程托管插件 + 共享内存音频通道
 #     仅用于验证「插件崩溃不影响主程序」与跨进程实时性，
 #     不链接进 MiniMixer，也不随主程序发布。
@@ -400,7 +580,7 @@ if(WIN32 AND NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
         target_link_libraries(${target} PRIVATE shell32 ole32 user32 gdi32 avrt winmm)
     endfunction()
 
-    add_executable(MiniMixerSandboxHost
+    add_executable(MiniMixerSandboxHost WIN32
         "${_sandbox_source_dir}/SandboxHostMain.cpp"
         "${_sandbox_source_dir}/SandboxProtocol.h"
         Source/Plugin/MiniMixer/Native/NativeVST3.cpp
@@ -437,6 +617,11 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
         NEEDS_MIDI_OUTPUT       FALSE
         IS_MIDI_EFFECT          FALSE
         EDITOR_WANTS_KEYBOARD_FOCUS FALSE)
+
+    # 托盘图标直接编译进主程序，运行时不依赖 exe 同目录下的 assets 文件。
+    juce_add_binary_data(MiniMixerTrayAssets
+        SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/assets/minixer_06_warm_orange.png")
+    target_link_libraries(MiniMixer PRIVATE MiniMixerTrayAssets)
 
     # 主程序和 POST_BUILD 随附文件统一直接输出到发布目录；显式设置各配置，
     # 避免 Visual Studio 自动追加 Release/Debug 子目录。
@@ -615,7 +800,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
         juce::juce_gui_basics)
 
     if(WIN32)
-        target_link_libraries(MiniMixer PRIVATE setupapi newdev cfgmgr32 advapi32 dwmapi ole32 winmm)
+        target_link_libraries(MiniMixer PRIVATE setupapi newdev cfgmgr32 advapi32 dwmapi ole32 shell32 winmm)
     endif()
 endif()
 

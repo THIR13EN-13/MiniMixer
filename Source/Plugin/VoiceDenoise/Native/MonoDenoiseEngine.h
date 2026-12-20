@@ -69,6 +69,11 @@ private:
         const PersonalizationProfile& profile, std::size_t bandCount) const noexcept;
 
     CausalFilterBank filterBank;
+    // 前置轻量 Wiener: 独立 CausalFilterBank 实例 + minimum tracker 噪声追踪
+    // 在主路径之前对输入做温和降噪 (最多压 6dB), 让 AI 收到 SNR 更高的信号
+    CausalFilterBank preFilterBank;
+    std::array<float, maxNoiseBandCount> preNoiseFloor {};
+    std::array<float, maxNoiseBandCount> preTargetGains {};
     NoiseProfileEstimator noiseEstimator;
     CausalVoiceModel voiceModel;          // 主模型：64 频带 hard_v2
     CausalVoiceModel voiceModelProtect;   // 保护模型：32 频带，低频更稳

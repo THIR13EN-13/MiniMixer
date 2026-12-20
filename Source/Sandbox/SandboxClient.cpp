@@ -63,6 +63,76 @@ std::wstring utf8ToWide (const std::string& text)
     return result;
 }
 
+std::wstring safePathComponent (std::wstring text)
+{
+    for (auto& c : text)
+        if (c < 32 || wcschr (L"<>:\"/\\|?*", c) != nullptr)
+            c = L'_';
+
+    while (! text.empty() && (text.back() == L' ' || text.back() == L'.'))
+        text.pop_back();
+
+    if (text.empty())
+        text = L"Plugin";
+    if (text.size() > 80)
+        text.resize (80);
+
+    return text;
+}
+
+bool isSameHostVersion (const wchar_t* first, const wchar_t* second)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a {}, b {};
+
+    if (! GetFileAttributesExW (first, GetFileExInfoStandard, &a)
+        || ! GetFileAttributesExW (second, GetFileExInfoStandard, &b))
+    {
+        return false;
+    }
+
+    const auto sizeA = (static_cast<std::uint64_t> (a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+    const auto sizeB = (static_cast<std::uint64_t> (b.nFileSizeHigh) << 32) | b.nFileSizeLow;
+    return sizeA == sizeB && CompareFileTime (&a.ftLastWriteTime, &b.ftLastWriteTime) == 0;
+}
+
+/** Windows 不支持直接修改运行中进程的映像名；用插件名建立固定路径的缓存副本，
+    任务管理器才能按实例显示不同的名称。路径不包含 PID 或启动时间，跨重启保持不变，
+    避免插件把宿主识别为新的程序而重复联网验证。 */
+std::wstring createPluginHostAlias (const ClientOptions& options)
+{
+    if (options.pluginDisplayName.empty())
+        return {};
+
+    const auto hostSeparator = options.hostExecutable.find_last_of (L"\\/");
+    if (hostSeparator == std::wstring::npos)
+        return {};
+
+    const std::wstring root = options.hostExecutable.substr (0, hostSeparator)
+                              + L"\\MiniMixerSandboxHosts";
+
+    if (CreateDirectoryW (root.c_str(), nullptr) == FALSE
+        && GetLastError() != ERROR_ALREADY_EXISTS)
+    {
+        return {};
+    }
+
+    const auto alias = root + L"\\"
+                       + safePathComponent (options.pluginDisplayName) + L".exe";
+
+    // 同版本直接复用，不能再因软件重启而创建新文件或改变路径。
+    if (isSameHostVersion (options.hostExecutable.c_str(), alias.c_str()))
+        return alias;
+
+    // 宿主更新时刷新副本；若正被其他同名插件实例占用，则先复用现有文件。
+    if (! CopyFileW (options.hostExecutable.c_str(), alias.c_str(), FALSE)
+        && GetFileAttributesW (alias.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        return {};
+    }
+
+    return alias;
+}
+
 } // namespace
 
 double steadyMicroseconds()
@@ -206,13 +276,28 @@ bool SandboxClient::launchHost (HANDLE& processHandle, std::wstring& error)
 {
     processHandle = nullptr;
 
-    std::wstring command = L"\"" + options.hostExecutable + L"\" --map \"" + mappingName
+    if (hostLaunchExecutable.empty()
+        || GetFileAttributesW (hostLaunchExecutable.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        hostLaunchExecutable = createPluginHostAlias (options);
+
+        // 缓存副本创建失败不应影响音频功能，退回原宿主路径。
+        if (hostLaunchExecutable.empty())
+            hostLaunchExecutable = options.hostExecutable;
+    }
+
+    std::wstring command = L"\"" + hostLaunchExecutable + L"\" --map \"" + mappingName
         + L"\" --plugin \"" + options.pluginPath + L"\" --parent-pid "
         + std::to_wstring (GetCurrentProcessId());
     if (! options.pluginClassName.empty())
         command += L" --class-name \"" + options.pluginClassName + L"\"";
     if (options.hostDelayMs > 0)
         command += L" --delay-ms " + std::to_wstring (options.hostDelayMs);
+
+    // 缓存副本位于主程序目录的 MiniMixerSandboxHosts 子目录，日志仍写回原宿主目录。
+    const auto hostSeparator = options.hostExecutable.find_last_of (L"\\/");
+    if (hostSeparator != std::wstring::npos)
+        command += L" --log-dir \"" + options.hostExecutable.substr (0, hostSeparator + 1) + L"\"";
 
     std::vector<wchar_t> commandLine (command.begin(), command.end());
     commandLine.push_back (L'\0');
@@ -221,9 +306,9 @@ bool SandboxClient::launchHost (HANDLE& processHandle, std::wstring& error)
     startupInfo.cb = sizeof (startupInfo);
     PROCESS_INFORMATION processInfo {};
 
-    const BOOL created = CreateProcessW (options.hostExecutable.c_str(), commandLine.data(),
+    const BOOL created = CreateProcessW (hostLaunchExecutable.c_str(), commandLine.data(),
                                          nullptr, nullptr, FALSE,
-                                         CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                                         CREATE_SUSPENDED,
                                          nullptr, nullptr, &startupInfo, &processInfo);
     if (! created)
     {
@@ -584,6 +669,9 @@ void SandboxClient::stop()
         CloseHandle (retired);
     }
     retiredHandles.clear();
+
+    // 固定路径的缓存副本跨插件卸载和软件重启保留，避免联网授权把宿主识别为新程序。
+    hostLaunchExecutable.clear();
 
     if (jobHandle != nullptr)
     {

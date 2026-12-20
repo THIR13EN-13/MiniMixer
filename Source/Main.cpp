@@ -7,6 +7,7 @@
 */
 
 #include <JuceHeader.h>
+#include <BinaryData.h>
 #include <atomic>
 #include <memory>
 #include <typeinfo>
@@ -22,6 +23,7 @@
   #define NOMINMAX
  #endif
  #include <windows.h>
+ #include <shobjidl.h>
  #include <commctrl.h>
  #include <dwmapi.h>
  #include <tlhelp32.h>
@@ -339,37 +341,14 @@ private:
 
     static juce::Image createTrayIconImage()
     {
-        auto loadProjectIcon = [] (const juce::File& file) -> juce::Image
+        // 图标由 CMake 的 BinaryData 编译进可执行文件，不能从外部 assets 目录加载，
+        // 否则用户替换同目录图片会改变托盘图标。
+        if (auto image = juce::ImageFileFormat::loadFrom (
+                BinaryData::minixer_06_warm_orange_png,
+                BinaryData::minixer_06_warm_orange_pngSize);
+            image.isValid())
         {
-            if (file.existsAsFile())
-            {
-                auto img = juce::ImageFileFormat::loadFrom (file);
-
-                if (img.isValid())
-                    return img.rescaled (32, 32, juce::Graphics::highResamplingQuality);
-            }
-
-            return {};
-        };
-
-        auto exeDir = juce::File::getSpecialLocation (juce::File::currentExecutableFile)
-                            .getParentDirectory();
-
-        // 从可执行文件所在目录逐级向上查找项目 assets 目录
-        for (auto dir = exeDir; dir.exists() && dir.getFullPathName().length() > 3; dir = dir.getParentDirectory())
-        {
-            auto img = loadProjectIcon (dir.getChildFile ("assets/minixer_06_warm_orange.png"));
-
-            if (img.isValid())
-                return img;
-        }
-
-        // 回退到当前工作目录
-        if (auto img = loadProjectIcon (juce::File::getCurrentWorkingDirectory()
-                                            .getChildFile ("assets/minixer_06_warm_orange.png"));
-            img.isValid())
-        {
-            return img;
+            return image.rescaled (32, 32, juce::Graphics::highResamplingQuality);
         }
 
         // 兜底：使用程序生成的圆形图标
@@ -601,6 +580,9 @@ bool MiniMixerApplication::moreThanOneInstanceAllowed()
 void MiniMixerApplication::initialise (const juce::String& commandLine)
 {
    #if JUCE_WINDOWS
+    // 与沙箱宿主使用相同的 AppUserModelID，让插件编辑器窗口归入 MiniMixer 的任务栏分组。
+    SetCurrentProcessExplicitAppUserModelID (L"MiniMixer");
+
     if (minimixer::isVirtualDriverMaintenanceCommandLine (commandLine))
     {
         setApplicationReturnValue (minimixer::runVirtualDriverMaintenanceCommand (commandLine));

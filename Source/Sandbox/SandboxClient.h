@@ -29,6 +29,7 @@ struct ClientOptions
     std::wstring hostExecutable;      // MiniMixerSandboxHost.exe 全路径
     std::wstring pluginPath;          // VST3 文件路径
     std::wstring pluginClassName;     // 外壳插件中要加载的类名（可为空）
+    std::wstring pluginDisplayName;   // 任务管理器中显示的插件名（可为空）
     double sampleRate = 48000.0;
     int maxBlockSize = 512;
     int timeoutMs = 8;                // 单块往返预算，超时即旁通
@@ -122,6 +123,7 @@ private:
 
     ClientOptions options;
     std::wstring mappingName;
+    std::wstring hostLaunchExecutable; // 实际启动的宿主路径，可能是固定路径的插件名缓存副本
 
     HANDLE mapHandle = nullptr;
     HANDLE requestEvent = nullptr;

@@ -36,7 +36,7 @@ AppSettings::AppSettings()
         minimizeToTray     = user->getBoolValue   ("minimizeToTray",     true);
         autoLoadPreset     = user->getBoolValue   ("autoLoadPreset",     false);
         suspendPluginsOnBypass = user->getBoolValue ("suspendPluginsOnBypass", false);
-        sandboxPlugins     = user->getBoolValue   ("sandboxPlugins",      false);
+        sandboxPlugins     = user->getBoolValue   ("sandboxPlugins",      true);
         hideTrackRouting   = user->getBoolValue   ("hideTrackRouting",    false);
         hideRackScrollbars = user->getBoolValue   ("hideRackScrollbars",  false);
         const auto precisionVersion = user->getIntValue ("controlAdjustmentPrecisionVersion", 1);

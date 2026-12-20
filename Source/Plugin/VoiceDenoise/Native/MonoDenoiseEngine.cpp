@@ -77,6 +77,7 @@ void MonoDenoiseEngine::prepare (double sampleRate, int /*maxSamplesPerBlock*/)
     }
 
     filterBank.prepare (currentSampleRate, activeBandCount);
+    preFilterBank.prepare (currentSampleRate, activeBandCount);
     voiceModel.prepare (activeBandCount);
     voiceModelProtect.prepare (protectModelBandCount);
     fftPathB.prepare (currentSampleRate, activeBandCount);
@@ -134,6 +135,7 @@ void MonoDenoiseEngine::switchBandCount (std::size_t bandCount) noexcept
     const auto nextMode = static_cast<std::size_t> (bandModeIndexForCount (activeBandCount));
     savedNoiseProfiles[nextMode] = validateProfile (savedNoiseProfiles[nextMode], activeBandCount);
     filterBank.prepare (currentSampleRate, activeBandCount);
+    preFilterBank.prepare (currentSampleRate, activeBandCount);
     voiceModel.prepare (activeBandCount);
     fftPathB.prepare (currentSampleRate, activeBandCount);
     noiseEstimator.prepare (currentSampleRate, activeBandCount);
@@ -147,6 +149,9 @@ void MonoDenoiseEngine::reset() noexcept
         cancelLearning (LearningMessage::cancelled);
 
     filterBank.reset();
+    preFilterBank.reset();
+    preNoiseFloor.fill (1.0f);   // 较大初始值, 让 minimum tracker 启动时快速降到位
+    preTargetGains.fill (1.0f);
     noiseEstimator.reset();
     voiceModel.reset();
     voiceModelProtect.reset();
@@ -209,6 +214,35 @@ float MonoDenoiseEngine::processSample (float input, const Parameters& parameter
         lowCutX2 = lowCutX1; lowCutX1 = x;
         lowCutY2 = lowCutY1; lowCutY1 = y;
         x = y;
+    }
+
+    // ── 前置轻量 Wiener: 让后续 AI / FftPathB 收到 SNR 更高的信号 ──
+    // 算法: minimum tracker 估计每 band 噪声地板 → Wiener gain, 下限 0.5 (最多压 6dB)
+    // 优势: 零延迟 (IIR 因果), 极低 CPU (~3%), 对 AI 输入分布扰动小
+    {
+        const auto& preBandPowers = preFilterBank.getBandPowers();
+        for (std::size_t band = 0; band < activeBandCount; ++band)
+        {
+            const float power = preBandPowers[band] > 1.0e-12f ? preBandPowers[band] : 1.0e-12f;
+            float& nf = preNoiseFloor[band];
+
+            // minimum tracker: power 低 → 立即跟随下降; power 高 → 慢速上升 (~1s 时间常数)
+            if (power < nf)
+                nf = power;
+            else
+                nf = nf * 1.00002f + 1.0e-12f;
+
+            // Wiener gain: snr / (1 + snr), 下限 0.5 (最多压 6dB)
+            const float snr = power / (nf + 1.0e-12f);
+            float g = snr / (1.0f + snr);
+            if (g < 0.5f) g = 0.5f;
+            if (g > 1.0f) g = 1.0f;
+            preTargetGains[band] = g;
+        }
+
+        // 复用主路径时间常数, attack=5ms / release=15ms
+        x = preFilterBank.processSample (x, preTargetGains,
+                                          attackCoefficient, dialogueReleaseCoefficient);
     }
 
     // FFT 路径 B：每 sample 喂数据，buffer 满时自动跑分析

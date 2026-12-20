@@ -223,7 +223,30 @@ LRESULT ToneGeneratorView::handleMessage (UINT message, WPARAM wParam, LPARAM lP
         {
             PAINTSTRUCT paintStruct {};
             const auto dc = BeginPaint (window, &paintStruct);
-            paint (dc);
+
+            // 双缓冲：拖动控件时会高频整窗失效，直接在屏幕 DC 上做 GDI+ 抗锯齿
+            // 整帧绘制会让清屏与各图元的中间帧可见，表现为调参时面板闪烁。
+            // 先渲染到内存位图再一次 BitBlt 上屏（与 Preamp610A/FET1176 同方案）。
+            RECT client {};
+            GetClientRect (window, &client);
+            const int bufferWidth = client.right - client.left;
+            const int bufferHeight = client.bottom - client.top;
+
+            if (bufferWidth > 0 && bufferHeight > 0)
+            {
+                HDC memoryDc = CreateCompatibleDC (dc);
+                HBITMAP memoryBitmap = CreateCompatibleBitmap (dc, bufferWidth, bufferHeight);
+                const auto previousBitmap = SelectObject (memoryDc, memoryBitmap);
+
+                paint (memoryDc);
+
+                BitBlt (dc, 0, 0, bufferWidth, bufferHeight, memoryDc, 0, 0, SRCCOPY);
+
+                SelectObject (memoryDc, previousBitmap);
+                DeleteObject (memoryBitmap);
+                DeleteDC (memoryDc);
+            }
+
             EndPaint (window, &paintStruct);
             return 0;
         }

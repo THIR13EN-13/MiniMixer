@@ -47,3 +47,12 @@ Thumbs.db
 *.bak
 __pycache__/
 *.py[cod]
+
+# ---- 本机多配置 CMake 构建目录 ----
+build-chroma/
+
+# ---- 测量原始数据（体积巨大，仅本地分析使用）----
+measurements/
+
+# ---- 本地 IDE / 代理配置 ----
+.trae/

@@ -164,7 +164,7 @@ SettingsComponent::SettingsComponent (juce::AudioDeviceManager& manager,
     sandboxPluginsToggle.setTooltip (
         TRANS ("开启后，之后加载的 VST3 插件会运行在独立的宿主进程（MiniMixerSandboxHost.exe）中，"
                "单个插件崩溃或卡死不会影响主程序。需要在主程序同目录存在该宿主程序；"
-               "已加载的插件需重新加载后才会切换；沙箱暂不支持侧链、MIDI 与参数自动化。默认关闭。"));
+               "已加载的插件需重新加载后才会切换；沙箱暂不支持侧链、MIDI 与参数自动化。默认打开。"));
 
     setupToggleButton (hideTrackRoutingToggle,
                        TRANS ("隐藏轨道顶部的输入/输出选择"));

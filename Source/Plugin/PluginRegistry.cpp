@@ -1299,23 +1299,9 @@ juce::FileSearchPath PluginRegistry::getVST3DefaultSearchPath() const
 //==============================================================================
 juce::FileSearchPath PluginRegistry::getScanSearchPaths() const
 {
-    juce::FileSearchPath paths (getVST3DefaultSearchPath());
-
-    for (int i = 0; i < customScanPaths.getNumPaths(); ++i)
-    {
-        const juce::File dir = customScanPaths[i];
-        const juce::String p = dir.getFullPathName();
-
-        bool already = false;
-
-        for (int j = 0; j < paths.getNumPaths(); ++j)
-            if (paths[j].getFullPathName() == p) { already = true; break; }
-
-        if (! already)
-            paths.add (dir);
-    }
-
-    return paths;
+    // 扫描目录完全由用户列表决定（首次启动时该列表已用默认目录初始化），
+    // 不再强制混入内置默认目录，因此用户可以删除任意目录。
+    return customScanPaths;
 }
 
 //==============================================================================
@@ -1378,8 +1364,36 @@ void PluginRegistry::loadCustomScanPaths()
 {
     customScanPaths = juce::FileSearchPath();
 
-    if (auto* props = AppSettings::getInstance().getPropertiesFile())
-        customScanPaths = juce::FileSearchPath (props->getValue ("customVst3ScanPaths"));
+    auto* props = AppSettings::getInstance().getPropertiesFile();
+
+    if (props == nullptr)
+        return;
+
+    const auto appendExistingDirs = [this] (const juce::FileSearchPath& paths)
+    {
+        for (int i = 0; i < paths.getNumPaths(); ++i)
+        {
+            const juce::File dir = paths[i];
+
+            if (dir.isDirectory())
+                customScanPaths.addIfNotAlreadyThere (dir);
+        }
+    };
+
+    // 旧版本只保存“用户自定义目录”，默认目录始终参与扫描；首次以新逻辑加载时
+    // 把默认目录并入列表，此后再不做强制合并，因此默认目录也能被用户删除，
+    // 空列表同样会被持久化（不会被重新填充）。
+    if (! props->getBoolValue ("vst3ScanPathsUserManaged", false))
+    {
+        appendExistingDirs (getVST3DefaultSearchPath());
+        appendExistingDirs (juce::FileSearchPath (props->getValue ("customVst3ScanPaths")));
+
+        saveCustomScanPaths();
+        props->setValue ("vst3ScanPathsUserManaged", true);
+        return;
+    }
+
+    appendExistingDirs (juce::FileSearchPath (props->getValue ("customVst3ScanPaths")));
 }
 
 //==============================================================================

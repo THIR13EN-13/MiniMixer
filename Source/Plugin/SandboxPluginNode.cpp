@@ -175,6 +175,7 @@ bool SandboxPluginNode::startHost (juce::String& errorMessage)
     // 外壳类插件（WaveShell 等）一个文件里包含多个类，必须把目标类名带过去，
     // 否则宿主只能加载外壳里的第一个类，导致加载错误或失败。
     options.pluginClassName = std::wstring (pluginDescription.name.toWideCharPointer());
+    options.pluginDisplayName = options.pluginClassName;
     options.sampleRate     = currentSampleRate;
     options.maxBlockSize   = kSandboxMaxBlockSize;
     options.timeoutMs      = static_cast<int> (juce::jlimit (3.0, 20.0, blockMs * 0.75));

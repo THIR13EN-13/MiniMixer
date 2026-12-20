@@ -1,0 +1,6 @@
+#!/usr/bin/env node
+'use strict';
+const fs=require('fs');
+function read(f){const ls=fs.readFileSync(f,'utf8').trim().split(/\r?\n/),h=ls[0].split(',');return ls.slice(1).map(l=>{const v=l.split(','),r={};h.forEach((k,i)=>r[k]=k==='group'?v[i]:Number(v[i]));return r;});}
+const ref=read('measurements/preamp610a/saturation_measurements.csv');
+for(const file of process.argv.slice(2)){const own=read(file);console.log('\n'+file);for(const f of [37,50,100]){const pairs=ref.filter(r=>r.frequency===f).map(r=>[r,own.find(o=>o.frequency===r.frequency&&o.input_gain===r.input_gain&&o.level===r.level&&o.amplitude===r.amplitude&&o.output===r.output)]).filter(([r,o])=>o);if(!pairs.length)continue;for(const [name,pp] of [['all',pairs],['high',pairs.filter(([r])=>r.amplitude>=.25)],['mid',pairs.filter(([r])=>r.amplitude===.1)],['z0.8-2',pairs.filter(([r])=>{const g=r.input_gain?10.45:1;return r.amplitude*g>=.06&&r.amplitude*g<=.3;})]]){if(!pp.length)continue;let dg=0,dt=0,harm=0,hn=0;for(const [r,o] of pp){dg+=Math.abs(o.gain_db-r.gain_db);dt+=Math.abs(100*(o.thd-r.thd));for(let h=2;h<=7;h++){const rr=r['h'+h]/r.fundamental,oo=o['h'+h]/o.fundamental;if(rr>.005){harm+=Math.abs(20*Math.log10(Math.max(oo,1e-9)/rr));hn++;}}}console.log(` f${f} ${name} n${pp.length} dG${(dg/pp.length).toFixed(3)} dTHD${(dt/pp.length).toFixed(2)} H${hn?(harm/hn).toFixed(2):'-'}`);}}}

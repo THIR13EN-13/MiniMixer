@@ -105,7 +105,7 @@ public:
 };
 
 //==============================================================================
-/** 扫描目录编辑器：列出内置默认目录（只读）+ 用户自定义目录（可增删）。 */
+/** 扫描目录编辑器：列出全部扫描目录（可任意增删，含首次启动预置的默认目录）。 */
 class ScanPathsEditorContent final : public juce::Component,
                                      private juce::ListBoxModel
 {
@@ -125,6 +125,10 @@ public:
         removeButton.onClick = [this] { removeSelected(); };
         removeButton.setEnabled (false);
         addAndMakeVisible (removeButton);
+
+        restoreButton.setButtonText (TRANS ("恢复默认目录"));
+        restoreButton.onClick = [this] { restoreDefaultPaths(); };
+        addAndMakeVisible (restoreButton);
 
         list.setModel (this);
         list.setColour (juce::ListBox::backgroundColourId, MixerLookAndFeel::getBackgroundColour());
@@ -148,6 +152,8 @@ public:
         removeButton.setBounds (header.removeFromRight (110));
         header.removeFromRight (8);
         addButton.setBounds (header.removeFromRight (120));
+        header.removeFromRight (8);
+        restoreButton.setBounds (header.removeFromRight (120));
         titleLabel.setBounds (header);
 
         bounds.removeFromTop (6);
@@ -170,11 +176,7 @@ public:
         g.setColour (MixerLookAndFeel::getTextColour());
         g.setFont (juce::Font (juce::FontOptions (14.0f)));
 
-        juce::String text = items[rowNumber].path;
-        if (! items[rowNumber].removable)
-            text += "  (" + TRANS ("默认") + ")";
-
-        g.drawText (text, 4, 0, width - 8, height,
+        g.drawText (items[rowNumber].path, 4, 0, width - 8, height,
                     juce::Justification::centredLeft, true);
     }
 
@@ -184,32 +186,18 @@ private:
     struct Item
     {
         juce::String path;
-        bool         removable;   // 仅自定义目录可移除，默认目录为只读内置
     };
 
     //==========================================================================
-    // 依据 PluginRegistry 当前的自定义目录重建显示列表。
+    // 依据 PluginRegistry 当前的扫描目录重建显示列表。
     void refresh()
     {
-        const auto defaultPaths = PluginRegistry::getInstance().getVST3DefaultSearchPath();
-        const auto customPaths  = PluginRegistry::getInstance().getCustomScanPaths();
+        const auto paths = PluginRegistry::getInstance().getScanSearchPaths();
 
         items.clearQuick();
 
-        for (int i = 0; i < defaultPaths.getNumPaths(); ++i)
-            items.add ({ defaultPaths[i].getFullPathName(), false });
-
-        for (int i = 0; i < customPaths.getNumPaths(); ++i)
-        {
-            bool isDefault = false;
-
-            for (int j = 0; j < defaultPaths.getNumPaths(); ++j)
-                if (defaultPaths[j].getFullPathName() == customPaths[i].getFullPathName())
-                { isDefault = true; break; }
-
-            if (! isDefault)
-                items.add ({ customPaths[i].getFullPathName(), true });
-        }
+        for (int i = 0; i < paths.getNumPaths(); ++i)
+            items.add ({ paths[i].getFullPathName() });
 
         list.updateContent();
         list.deselectAllRows();
@@ -218,8 +206,7 @@ private:
 
     void refreshRemoveButton()
     {
-        const int row = list.getSelectedRow();
-        removeButton.setEnabled (juce::isPositiveAndBelow (row, items.size()) && items[row].removable);
+        removeButton.setEnabled (juce::isPositiveAndBelow (list.getSelectedRow(), items.size()));
     }
 
     void addFolder()
@@ -249,11 +236,23 @@ private:
     {
         const int row = list.getSelectedRow();
 
-        if (juce::isPositiveAndBelow (row, items.size()) && items[row].removable)
+        if (juce::isPositiveAndBelow (row, items.size()))
         {
             PluginRegistry::getInstance().removeScanPath (juce::File (items[row].path));
             refresh();
         }
+    }
+
+    // 把 VST3 默认目录重新加入列表（已存在的会自动跳过）。
+    void restoreDefaultPaths()
+    {
+        const auto defaults = PluginRegistry::getInstance().getVST3DefaultSearchPath();
+
+        for (int i = 0; i < defaults.getNumPaths(); ++i)
+            if (defaults[i].isDirectory())
+                PluginRegistry::getInstance().addScanPath (defaults[i]);
+
+        refresh();
     }
 
     //==========================================================================
@@ -262,6 +261,7 @@ private:
     juce::Label                      titleLabel;
     juce::TextButton                 addButton;
     juce::TextButton                 removeButton;
+    juce::TextButton                 restoreButton;
     std::shared_ptr<juce::FileChooser> chooser;
 };
 

@@ -1030,13 +1030,39 @@ void ChannelStripComponent::setRoutingOptions (const juce::StringArray& inputLab
                                                int selectedOutputId)
 {
     inputRoutingCombo.clear (juce::dontSendNotification);
+
+    // 声卡输入的 ID 约定：奇数为立体声对，偶数为单声道；
+    // 其它输入源（蓝牙、ASIOVADPRO 等）使用更大的 ID，继续放在根菜单。
+    juce::PopupMenu stereoInputMenu;
+    juce::PopupMenu monoInputMenu;
+    int firstOtherInput = 0;
+
     for (int i = 0; i < inputLabels.size() && i < inputIds.size(); ++i)
+    {
+        const int id = inputIds[i];
+
+        if (id <= 0 || id >= 5000)
+            break;
+
+        auto& menu = (id % 2) != 0 ? stereoInputMenu : monoInputMenu;
+        menu.addItem (id, inputLabels[i]);
+        firstOtherInput = i + 1;
+    }
+
+    if (stereoInputMenu.getNumItems() > 0)
+        inputRoutingCombo.getRootMenu()->addSubMenu (TRANS ("立体声"), stereoInputMenu);
+
+    if (monoInputMenu.getNumItems() > 0)
+        inputRoutingCombo.getRootMenu()->addSubMenu (TRANS ("单声道"), monoInputMenu);
+
+    for (int i = firstOtherInput; i < inputLabels.size() && i < inputIds.size(); ++i)
     {
         if (inputIds[i] == 0)
             inputRoutingCombo.addSeparator();
         else
             inputRoutingCombo.addItem (inputLabels[i], inputIds[i]);
     }
+
     inputRoutingCombo.setSelectedId (selectedInputId, juce::dontSendNotification);
 
     outputRoutingCombo.clear (juce::dontSendNotification);

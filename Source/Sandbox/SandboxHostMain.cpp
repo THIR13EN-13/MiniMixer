@@ -28,6 +28,7 @@
 #include <avrt.h>
 #include <immintrin.h>
 #include <ole2.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <timeapi.h>
 
@@ -77,12 +78,14 @@ namespace
 {
 constexpr int kHostSpinIterations = 2048; // 事件等待前短暂抢跑；避免长 PAUSE 在新型 CPU 上形成毫秒级空转
 constexpr DWORD kEditorWindowExStyle = WS_EX_DLGMODALFRAME; // 保留标题栏但不显示窗口图标
+std::wstring hostLogDirectory; // 临时插件名副本仍把日志写回原宿主目录
 
 struct HostOptions
 {
     std::wstring mapName;
     std::wstring pluginPath;
     std::wstring className;   // 外壳插件中要加载的类名（可为空）
+    std::wstring logDirectory; // 日志目录（临时副本启动时传入原宿主目录）
     std::uint32_t parentPid = 0;
     int delayMs = 0;
 };
@@ -120,12 +123,22 @@ void publishError (SharedHeader* header, const std::wstring& text){
 /** 追加诊断日志到宿主同目录的 MiniMixerSandbox.log（UTF-8）。 */
 void appendHostLog (const std::wstring& text)
 {
-    wchar_t modulePath[MAX_PATH] {};
-    if (GetModuleFileNameW (nullptr, modulePath, MAX_PATH) == 0)
-        return;
+    std::filesystem::path logPath;
+
+    if (! hostLogDirectory.empty())
+    {
+        logPath = std::filesystem::path (hostLogDirectory) / L"MiniMixerSandbox.log";
+    }
+    else
+    {
+        wchar_t modulePath[MAX_PATH] {};
+        if (GetModuleFileNameW (nullptr, modulePath, MAX_PATH) == 0)
+            return;
+
+        logPath = std::filesystem::path (modulePath).parent_path() / L"MiniMixerSandbox.log";
+    }
 
     std::error_code pathError;
-    auto logPath = std::filesystem::path (modulePath).parent_path() / L"MiniMixerSandbox.log";
 
     HANDLE file = CreateFileW (logPath.c_str(), FILE_APPEND_DATA,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -170,6 +183,8 @@ bool parseOptions (int argc, wchar_t** argv, HostOptions& options)
             options.pluginPath = value;
         else if (argument == L"--class-name" && next (value))
             options.className = value;
+        else if (argument == L"--log-dir" && next (value))
+            options.logDirectory = value;
         else if (argument == L"--parent-pid" && next (value))
             options.parentPid = static_cast<std::uint32_t> (std::wcstoul (value, nullptr, 10));
         else if (argument == L"--delay-ms" && next (value))
@@ -359,9 +374,13 @@ public:
 
 } // namespace
 
-int wmain (int argc, wchar_t** argv)
+int runHost (int argc, wchar_t** argv)
 {
-    SetConsoleOutputCP (CP_UTF8);
+    // 必须在创建任何窗口前设置；与主程序一致的任务栏 ID 可让沙箱编辑器
+    // 和 MiniMixer 主窗口归到同一个任务栏分组。
+    SetCurrentProcessExplicitAppUserModelID (L"MiniMixer");
+
+    // GUI 子系统不创建控制台，避免任务管理器出现“控制台窗口主机”。
 
     // 跨进程 SetParent 要求两个进程 DPI 感知一致，否则会失败
     // （JUCE 主程序是 Per-Monitor V2）。
@@ -375,6 +394,8 @@ int wmain (int argc, wchar_t** argv)
         reportError (L"参数无效：需要 --map 与 --plugin");
         return 2;
     }
+
+    hostLogDirectory = options.logDirectory;
 
     // ---- 共享内存 -----------------------------------------------------------
     HANDLE mapping = OpenFileMappingW (FILE_MAP_ALL_ACCESS, FALSE, options.mapName.c_str());
@@ -996,4 +1017,19 @@ int wmain (int argc, wchar_t** argv)
     UnmapViewOfFile (header);
     CloseHandle (mapping);
     return 0;
+}
+
+// GUI 子系统入口。保留原有 argc/argv 解析逻辑，同时避免 console subsystem
+// 为每个插件宿主额外启动 conhost.exe。
+int WINAPI wWinMain (HINSTANCE, HINSTANCE, PWSTR, int)
+{
+    int argc = 0;
+    auto* argv = CommandLineToArgvW (GetCommandLineW(), &argc);
+
+    if (argv == nullptr)
+        return 2;
+
+    const int result = runHost (argc, argv);
+    LocalFree (argv);
+    return result;
 }

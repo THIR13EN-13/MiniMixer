@@ -91,7 +91,7 @@ public:
         Timer）调用 pumpScanResults() 把结果应用到 KnownPluginList / 增量元数据 /
         扫描报告，并返回 UI 反馈。该入口不阻塞消息线程，避免扫描期间整个软件卡死。
 
-        扫描目录取 getScanSearchPaths()（内置默认目录 + 用户自定义目录）。
+        扫描目录取 getScanSearchPaths()（用户可编辑列表，首次启动预置默认目录）。
     */
     void startAsyncScan (bool recursive, ScanMode mode = ScanMode::incremental);
 
@@ -127,23 +127,23 @@ public:
     void setPluginEnabled (const juce::String& identifier, bool enabled);
 
     //==============================================================================
-    /** 返回 VST3 格式的默认扫描路径。 */
+    /** 返回 VST3 格式的默认扫描路径（仅用于首次启动时初始化扫描目录列表）。 */
     juce::FileSearchPath getVST3DefaultSearchPath() const;
 
     //==============================================================================
-    /** 返回全部扫描目录 = 内置默认目录 + 用户自定义目录（去重）。 */
+    /** 返回全部扫描目录（用户可编辑列表；首次启动时以默认目录初始化）。 */
     juce::FileSearchPath getScanSearchPaths() const;
 
-    /** 返回用户自定义的扫描目录（不含内置默认目录）。 */
+    /** 返回用户可编辑的扫描目录列表（含首次启动预置的默认目录）。 */
     juce::FileSearchPath getCustomScanPaths() const;
 
-    /** 新增一个用户自定义扫描目录。 */
+    /** 新增一个扫描目录。 */
     void addScanPath (const juce::File& dir);
 
-    /** 移除一个用户自定义扫描目录。 */
+    /** 移除一个扫描目录（默认目录同样可移除）。 */
     void removeScanPath (const juce::File& dir);
 
-    /** 用一组新目录替换全部用户自定义扫描目录。 */
+    /** 用一组新目录替换全部扫描目录。 */
     void setCustomScanPaths (const juce::FileSearchPath& paths);
 
     //==============================================================================
@@ -203,7 +203,7 @@ private:
     // —— 增量元数据在后台线程（读取 skip 判定）与消息线程（写入结果）间共享 ——
     std::mutex metadataMutex;
 
-    // —— 用户自定义扫描目录（持久化于 PropertiesFile，仅消息线程访问）——
+    // —— 扫描目录列表（持久化于 PropertiesFile，仅消息线程访问；首次启动写入默认目录）——
     juce::FileSearchPath customScanPaths;
     void loadCustomScanPaths();
     void saveCustomScanPaths() const;
